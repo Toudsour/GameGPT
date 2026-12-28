@@ -1,0 +1,16 @@
+phase,epoch_or_pass,action_loss,value_loss,action_accuracy,priority_errors,all_errors,minimum_priority_margin
+imitation,1,0.80114633,0.7251426,0.7288447,,,
+imitation,5,0.23577017,0.3358399,0.91885763,,,
+imitation,10,0.09621147,0.23010461,0.96625829,,,
+imitation,20,0.03300619,0.15381736,0.98888618,,,
+imitation,40,0.01143665,0.06916657,0.99610043,,,
+imitation,60,0.00234071,0.02868535,0.999138,,,
+imitation,80,0.00087413,0.01309184,0.99964088,,,
+imitation,100,0.00025126,0.00688119,0.9998461,,,
+imitation,105,0.00017709,0.00637199,0.99988717,,,
+vision_refinement,0,,,,5,7,-0.53714323
+vision_refinement,1,,,,1,4,-0.00240564
+vision_refinement,3,,,,0,4,0.00969267
+vision_refinement,5,,,,0,5,0.01458931
+vision_refinement,10,,,,0,5,0.08371544
+vision_refinement,14,,,,0,4,0.51286983
