@@ -10,7 +10,7 @@ from .inference import GreedyPolicy, load_policy
 from .transfer import _save
 
 
-def play_campaign(model, config, device, opening, reset_history=False):
+def play_campaign(model, config, device, opening, reset_history=False, *, on_success=None):
     stages = adapter(config["name"]).STAGES
     if config.get("stage", stages[0]) != stages[0]:
         raise ValueError("A campaign must start at the beginning")
@@ -29,6 +29,8 @@ def play_campaign(model, config, device, opening, reset_history=False):
                 obs, _, done, timeout, info = env.step(action)
                 if done or timeout:
                     break
+            if on_success is not None and info["success"]:
+                on_success(stage, bytes(controls))
             rows.append(
                 dict(
                     stage=stage,

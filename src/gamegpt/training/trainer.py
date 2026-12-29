@@ -14,10 +14,12 @@ from torch.utils.tensorboard import SummaryWriter
 
 from ..checkpoint import save_atomic
 from ..envs import adapter
+from ..envs.controls import layout_for, remap, validate_interface
 from ..envs.pool import Pool
 from ..model import Agent, History
 from . import ppo
 from .explore import reconcile_metrics
+from .phasic import Phasic, optimizer_for
 
 
 def stage_schedule(config):
@@ -41,20 +43,46 @@ def stage_schedule(config):
     return stages * (train["envs"] // len(stages))
 
 
+def expand_controller(weights, source, target):
+    """Preserve common logits exactly. Added rows start below the mean logit."""
+    index = remap(source, target)
+    result = dict(weights)
+    for name in ("control.weight", "policy.weight", "policy.bias"):
+        old = weights[name]
+        offset = int(name == "control.weight")
+        avg = old[offset:].mean(dim=0)
+        if name == "policy.bias":
+            avg = avg - 2.0
+        new = avg.expand(len(target) + offset, *old.shape[1:]).clone()
+        new[:offset] = old[:offset]
+        new[[i + offset for i in index]] = old[offset:]
+        result[name] = new
+    return result
+
+
 def initialize_policy(policy, pool, config):
     train = config["train"]
     data = Path(train["initialize"]).read_bytes()
     if hashlib.sha256(data).hexdigest() != train["initialize_sha256"]:
         raise ValueError("Initialization policy digest changed")
     init = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+    src = init["config"]["env"]
+    dst = config["env"]
+    source, target = layout_for(src), layout_for(dst)
+    expand = train.get("expand_controls", False) and not policy.factorized
     if (
         init["shape"] != pool.shape
-        or init["actions"] != pool.actions
+        or init["actions"] != len(source)
+        or pool.actions != len(target)
+        or (source != target and not expand)
         or init["config"]["model"] != config["model"]
         or init["config"]["env"]["name"] != config["env"]["name"]
     ):
         raise ValueError("Incompatible initialization policy")
-    policy.load_state_dict(init["model"])
+    weights = init["model"]
+    if source != target:
+        weights = expand_controller(weights, source, target)
+    policy.load_state_dict(weights)
     if "initial_logit_scale" in train:
         scale = float(train["initial_logit_scale"])
         if not 0 < scale <= 1:
@@ -79,7 +107,9 @@ def by_stage(outcomes):
     return totals
 
 
-def checkpoint(model, optimizer, pool, history, config, iteration, directory, recent, episodes):
+def checkpoint(
+    model, optimizer, pool, history, config, iteration, directory, recent, episodes, phase=None
+):
     policy = dict(
         model=model.state_dict(),
         config=config,
@@ -99,7 +129,41 @@ def checkpoint(model, optimizer, pool, history, config, iteration, directory, re
         episodes=episodes,
         cuda_rng=torch.cuda.get_rng_state() if history.frames.is_cuda else None,
     )
+    if phase is not None:
+        full["phasic"] = phase.state_dict()
     save_atomic(full, directory / "latest.pt")
+
+
+def build_learner(config, pool, device, *, resume=False):
+    train = config["train"]
+    validate_interface(config["env"], pool.actions, config["model"])
+    algorithm = train.get("algorithm", "ppo")
+    if algorithm not in ("ppo", "ppg"):
+        raise ValueError(f"Unknown algorithm {algorithm!r}")
+    policy = Agent(pool.shape, pool.actions, **config["model"]).to(device)
+    if not resume and train.get("initialize"):
+        initialize_policy(policy, pool, config)
+    optimizer = optimizer_for(policy, train)
+    history = History(pool.reset(train["seed"]), policy.context, device)
+    phase = Phasic(policy, train) if algorithm == "ppg" else None
+    return policy, optimizer, history, phase
+
+
+def step(pool, policy, optimizer, history, train, phase, *, replay=None, actor=None):
+    batch, outcomes = ppo.collect(
+        pool,
+        policy,
+        history,
+        train,
+        history.frames.device,
+        critic=phase.critic if phase else None,
+        actor=actor,
+    )
+    if phase:
+        stats = phase.update(policy, optimizer, batch, replay=replay)
+    else:
+        stats = ppo.update(policy, optimizer, batch, train, replay=replay)
+    return stats, outcomes, batch[2]
 
 
 def run(config, directory, device, resume=None):
@@ -126,13 +190,7 @@ def run(config, directory, device, resume=None):
 
         replay = replay_loss(config, device)
     with Pool(env, train["envs"], stages=stages) as pool:
-        policy = Agent(pool.shape, pool.actions, **config["model"]).to(device)
-        if not resume and train.get("initialize"):
-            initialize_policy(policy, pool, config)
-        optimizer = torch.optim.Adam(
-            policy.parameters(), lr=train["learning_rate"], eps=1e-5, fused=device.type == "cuda"
-        )
-        history = History(pool.reset(train["seed"]), policy.context, device)
+        policy, optimizer, history, phase = build_learner(config, pool, device, resume=resume)
         start = episodes = 0
         recent = deque(maxlen=100)
         if resume:
@@ -145,6 +203,8 @@ def run(config, directory, device, resume=None):
                 raise ValueError("Resume configuration does not match the checkpoint.")
             policy.load_state_dict(state["model"])
             optimizer.load_state_dict(state["optimizer"])
+            if phase:
+                phase.load_state_dict(state["phasic"])
             pool.call("restore", state["env_states"])
             history.frames = state["frames"].to(device)
             history.previous = state["previous"].to(device)
@@ -173,8 +233,9 @@ def run(config, directory, device, resume=None):
             timer = time.monotonic()
             batch_size = pool.count * train["horizon"]
             for iteration in range(start + 1, train["updates"] + 1):
-                batch, outcomes = ppo.collect(pool, policy, history, train, device)
-                stats = ppo.update(policy, optimizer, batch, train, replay=replay)
+                stats, outcomes, _ = step(
+                    pool, policy, optimizer, history, train, phase, replay=replay
+                )
                 recent.extend(outcomes)
                 episodes += len(outcomes)
                 progress = [x["progress"] for x in recent] or [0]
@@ -219,6 +280,7 @@ def run(config, directory, device, resume=None):
                         directory,
                         recent,
                         episodes,
+                        phase,
                     )
                     if (directory / "STOP").exists():
                         return

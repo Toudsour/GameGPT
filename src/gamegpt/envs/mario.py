@@ -7,19 +7,23 @@ import gymnasium as gym
 import numpy as np
 import stable_retro as retro
 
-from .mario_screen import ACTIONS, NATIVE, ROM_SHA256, Screen, grayscale, rom_path, training_start
+from .controls import ACTIONS, action_layout
+from .mario_screen import NATIVE as NATIVE
 from .mario_screen import PROFILES as PROFILES
+from .mario_screen import (
+    REFERENCE,
+    ROM_SHA256,
+    Screen,
+    button_masks,
+    grayscale,
+    image_shape,
+    rom_path,
+    training_start,
+)
 from .mario_screen import start_cases as start_cases
 
 STAGES = tuple(f"{world}-{level}" for world in range(1, 9) for level in range(1, 5))
 LIMITS = {"max_steps": 600, "stall_steps": 64}
-
-
-def action_layout(down_button=False):
-    """Optional control ablation with the same action head on every level."""
-    if not down_button:
-        return ACTIONS
-    return tuple(("DOWN",) if keys == ("B",) else keys for keys in ACTIONS)
 
 
 def stage_indices(stage):
@@ -107,6 +111,8 @@ class Env(gym.Env):
         stop_on_fall=False,
         down_button=False,
         continuous=False,
+        controls=None,
+        image_size=None,
     ):
         if continuous and stage != "1-1":
             raise ValueError("A continuous run always starts from the title at 1-1")
@@ -125,18 +131,15 @@ class Env(gym.Env):
         if monitor_only and (fast_finish or stop_on_fall):
             raise ValueError("Evaluation must verify the complete transition")
         self.native = native
-        if native:
-            self.observation_space = gym.spaces.Box(0, 255, NATIVE, dtype=np.uint8)
+        self.image_size = image_shape(native, image_size)
+        self.observation_space = gym.spaces.Box(0, 255, self.image_size, dtype=np.uint8)
         self.death_cost, self.success_reward = death_cost, success_reward
         if min(repeat, max_steps, stall_steps) <= 0:
             raise ValueError("Action repeat and episode limits must be positive")
         self.on_frame: Callable | None = None
-        self.actions = action_layout(down_button)
-        names = retro.get_system_info("Nes")["buttons"]
-        self.masks = {
-            action: np.array([b in action for b in names], np.uint8)
-            for action in (*self.actions, ("START",))
-        }
+        self.actions = action_layout(down_button, controls)
+        self.action_space = gym.spaces.Discrete(len(self.actions))
+        self.masks = button_masks(self.actions)
         self.core = retro.RetroEmulator(str(path))
         self.data = retro.data.GameData()
         self.core.configure_data(self.data)
@@ -178,7 +181,7 @@ class Env(gym.Env):
         return self.core.get_screen()
 
     def _pixels(self):
-        return grayscale(self.render(), self.native)
+        return grayscale(self.render(), self.native, self.image_size)
 
     @staticmethod
     def _progress(ram):
@@ -213,7 +216,7 @@ class Env(gym.Env):
             "world": ram[0x75F] + 1,
             "level": ram[0x75C] + 1,
         }
-        if self.native:
+        if self.native or self.image_size != REFERENCE:
             info["reference_hash"] = sha256(grayscale(self.render())).hexdigest()
         return self._pixels(), info
 

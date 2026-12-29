@@ -18,6 +18,7 @@ Games/
 *.state
 *.pt
 !checkpoints/best.pt
+!checkpoints/mario-research.pt
 *.pth
 *.ckpt
 *.safetensors

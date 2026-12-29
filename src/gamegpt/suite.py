@@ -151,6 +151,8 @@ def benchmark(
     )
     if env.get("down_button"):
         spec["down_button"] = True
+    if "controls" in env:
+        spec["controls"] = env["controls"]
     directory.mkdir(exist_ok=True, parents=True)
     report = directory / "summary.json"
     if report.exists() and json.loads(report.read_text())["spec"] != spec:

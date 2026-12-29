@@ -38,6 +38,7 @@ def run_trials(
     sample_seed=None,
     shared_pool=None,
     log_every=1,
+    on_success=None,
 ):
     rows = []
     generator = (
@@ -74,6 +75,8 @@ def run_trials(
                     obs[i], _, terminal, timeout, info = result
                     if terminal or timeout:
                         active[i] = False
+                        if on_success is not None and info["success"]:
+                            on_success(first + i, group[i], bytes(choices[i]))
                         rows.append(
                             dict(
                                 index=first + i,
@@ -85,7 +88,7 @@ def run_trials(
                                 **info,
                             )
                         )
-            if len(rows) == len(cases) or (first // workers + 1) % log_every == 0:
+            if log_every and (len(rows) == len(cases) or (first // workers + 1) % log_every == 0):
                 print(
                     f"{len(rows)}/{len(cases)} completed | {sum(r['success'] for r in rows)} wins",
                     flush=True,

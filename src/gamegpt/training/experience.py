@@ -24,15 +24,15 @@ class Branch:
     grounded: bool
 
 
-def proposals(rng, count, diverse):
+def proposals(rng, count, diverse, actions=ACTIONS):
     """A prior over action durations, with the two most common controls of the 1-1 policy."""
-    run = ACTIONS.index(("RIGHT", "B"))
-    jump = ACTIONS.index(("RIGHT", "A", "B"))
+    run = actions.index(("RIGHT", "B"))
+    jump = actions.index(("RIGHT", "A", "B"))
     button = rng.choice([run, jump])
     # Unusually long gaps between jumps can uncover alternative paths.
     spacing = rng.choice([0, 0, 0, 1, 2])
     while count:
-        action = rng.randrange(len(ACTIONS)) if rng.random() < diverse else button
+        action = rng.randrange(len(actions)) if rng.random() < diverse else button
         if spacing and action == run:
             steps = min(count, rng.choice((1, 5, 9, 12, 17, 20, 31, 45)) * spacing)
         else:
@@ -42,10 +42,10 @@ def proposals(rng, count, diverse):
         count -= steps
 
 
-def alignment_prefix():
+def alignment_prefix(actions=ACTIONS):
     """Candidate for the training search only. Both controls move to the left boundary."""
-    left = ACTIONS.index(("LEFT",))
-    left_run = ACTIONS.index(("LEFT", "B"))
+    left = actions.index(("LEFT",))
+    left_run = actions.index(("LEFT", "B"))
     return bytes([left_run] * 7 + [left] * 4 + [left_run] * 3)
 
 
@@ -88,7 +88,8 @@ def explore(game, start, rng, budget, prefix=b"", *, initial_state=None):
         path = bytearray(parent.path)
         value = parent.score
         width = min(budget - used, rng.choice([19, 26, 43, 82]) + 6 * back)
-        for i, action in enumerate(proposals(rng, width, rng.choice([0, 0, 0.04, 0.15, 0.35]))):
+        diversity = rng.choice([0, 0, 0.04, 0.15, 0.35])
+        for i, action in enumerate(proposals(rng, width, diversity, game.actions)):
             reward, done, timeout, info = game.advance(action)
             used += 1
             value += reward
@@ -148,7 +149,11 @@ def _work(task):
         return stage, record["success"], record["progress"], record["steps"]
     with make(dict(cfg, stage=stage)) as game:
         record = explore(
-            game, start, random.Random(game_seed), budget, alignment_prefix() if align else b""
+            game,
+            start,
+            random.Random(game_seed),
+            budget,
+            alignment_prefix(game.actions) if align else b"",
         )
         # Verify the entire trace from the start with no jumps between saves.
         _, initial = game.reset(options=start)

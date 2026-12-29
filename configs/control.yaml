@@ -1,5 +1,6 @@
 env:
   name: mario
+  controls: standard14
   rom: Games/super-mario-bros/Super Mario Bros. (World).nes
   repeat: 6
 model:

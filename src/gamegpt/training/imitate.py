@@ -16,6 +16,7 @@ import yaml
 
 from ..checkpoint import save_atomic
 from ..envs import adapter, make
+from ..envs.controls import layout_for, validate_interface
 from ..model import Agent
 from .experience import replay
 from .trainer import initialize_policy
@@ -201,7 +202,8 @@ def fit(
     print(f"Replaying {len(traces)} training traces", flush=True)
     frames, prev, actions, returns, indices = dataset(config, traces, device, workers, continuous)
     shape = tuple(frames.shape[1:])
-    choices = len(adapter(config["env"]["name"]).ACTIONS)
+    choices = len(layout_for(config["env"]))
+    validate_interface(config["env"], choices, config["model"])
     model = Agent(shape, choices, **config["model"]).to(device)
     if train.get("initialize"):
         initialize_policy(model, SimpleNamespace(actions=choices, shape=shape), config)

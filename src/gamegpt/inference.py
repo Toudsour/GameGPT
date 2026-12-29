@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 
+from .envs.controls import validate_interface
 from .model import Agent
 
 
@@ -48,6 +49,7 @@ def load_policy(checkpoint, device):
     # Hash the exact bytes used for evaluation, even when latest.pt is replaced concurrently.
     payload = Path(checkpoint).read_bytes()
     data = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+    validate_interface(data["config"]["env"], data["actions"], data["config"]["model"])
     model = Agent(data["shape"], data["actions"], **data["config"]["model"])
     model.load_state_dict(data["model"])
     # Evaluation metadata only. The network never receives the current level.

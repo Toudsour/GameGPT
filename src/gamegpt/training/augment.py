@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from ..envs import make
-from ..envs.mario import ACTIONS, STAGES, below_playfield
+from ..envs.mario import STAGES, below_playfield
 from ..envs.mario_screen import PROFILES, _prefix, start_cases
 
 
@@ -64,8 +64,8 @@ def probe(task):
     records = []
     budget = 0
     # Continue briefly if the altered start places the agent just short of the goal.
-    actions = r["actions"] + [ACTIONS.index(("RIGHT", "B"))] * 25
     with make(dict(spec["config"], stage=stage)) as env:
+        actions = r["actions"] + [env.actions.index(("RIGHT", "B"))] * 25
         for i, c in enumerate(openings(seed, count, base)):
             result, cost = try_actions(env, c, actions)
             budget += cost

@@ -2,6 +2,7 @@
 
 import multiprocessing as mp
 import traceback
+from multiprocessing.connection import wait
 
 import numpy as np
 
@@ -34,9 +35,22 @@ def _serve(pipe, config, pixels_only):
                 result = (obs, reward, done, info if done else None)
             elif command == "trial":
                 result = None if arg is None else env.step(arg)
+            elif command == "campaign":
+                if not config.get("continuous"):
+                    raise ValueError("A campaign requires a continuous console")
+                if env.started:
+                    env.close()
+                    env = make(config)
+                result = env.reset(options=arg)
+            elif command == "next":
+                result = env.continue_stage()
             elif command == "begin":
                 result = None if arg is None else env.reset(options=arg)
-                if result is not None and "stage" in config and result[1]["stage"] != config["stage"]:
+                if (
+                    result is not None
+                    and "stage" in config
+                    and result[1]["stage"] != config["stage"]
+                ):
                     raise RuntimeError("Unexpected stage at evaluation start")
             elif command == "snapshot":
                 result = env.snapshot()
@@ -73,12 +87,16 @@ class Pool:
             for i in range(count):
                 settings = config if stages is None else {**config, "stage": stages[i]}
                 parent, child = ctx.Pipe()
-                process = ctx.Process(target=_serve, args=(child, settings, pixels_only), daemon=True)
+                process = ctx.Process(
+                    target=_serve, args=(child, settings, pixels_only), daemon=True
+                )
                 process.start()
                 child.close()
                 self.workers.append((parent, process))
-            for pipe, _ in self.workers:
-                self.shape, self.actions = _recv(pipe)
+            interfaces = [_recv(pipe) for pipe, _ in self.workers]
+            if len(set(interfaces)) != 1:
+                raise ValueError("Workers must agree on observation and action shapes")
+            self.shape, self.actions = interfaces[0]
         except BaseException:
             self.close()
             raise
@@ -87,6 +105,14 @@ class Pool:
         for (pipe, _), arg in zip(self.workers, args, strict=True):
             pipe.send((command, arg))
         return [_recv(pipe) for pipe, _ in self.workers]
+
+    def send(self, lane, command, arg):
+        self.workers[lane][0].send((command, arg))
+
+    def ready(self, lanes, timeout=None):
+        """Read completed lanes without blocking everyone on a long cutscene."""
+        pipes = {self.workers[i][0]: i for i in lanes}
+        return [(pipes[p], _recv(p)) for p in wait(pipes, timeout)]
 
     def reset(self, seed):
         return np.stack(

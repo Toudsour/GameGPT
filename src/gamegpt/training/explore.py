@@ -9,10 +9,12 @@ import yaml
 from torch.utils.tensorboard import SummaryWriter
 
 from ..checkpoint import save_atomic
+from ..envs.controls import validate_interface
 from ..envs.pool import Pool
 from ..model import Agent, History, reduce_gray
 from . import ppo
 from .intrinsic import Distillation, Dynamics, VisualGoals, coverage, features
+from .phasic import optimizer_for
 
 
 def reconcile_metrics(path, start):
@@ -116,6 +118,8 @@ def run(config, directory, device, resume=None):
     train = config["train"]
     settings = config["intrinsic"]
     mode = settings["method"]
+    if train.get("algorithm", "ppo") != "ppo":
+        raise ValueError("Use the scored training configuration for phasic policy gradients")
     if mode not in ("rnd", "episodic", "dynamics", "controllability", "goals"):
         raise ValueError(f"Unknown intrinsic method {mode}")
     device = torch.device(device)
@@ -123,6 +127,7 @@ def run(config, directory, device, resume=None):
     torch.set_num_threads(2)
     torch.set_float32_matmul_precision("high")
     with Pool(config["env"], train["envs"], pixels_only=True) as pool:
+        validate_interface(config["env"], pool.actions, config["model"])
         model = Agent(pool.shape, pool.actions, **config["model"])
         if sum(p.numel() for p in model.parameters()) > train.get("parameter_limit", float("inf")):
             raise ValueError("Policy exceeds parameter_limit")
@@ -130,9 +135,7 @@ def run(config, directory, device, resume=None):
         reference_size = tuple(settings.get("reference_size", pool.shape))
         if reference_size != pool.shape and not train.get("chunk_size"):
             raise ValueError("Separate sensor and reward views require compact rollouts")
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=train["learning_rate"], eps=1e-5, fused=device.type == "cuda"
-        )
+        optimizer = optimizer_for(model, train)
         auxiliary = aux_opt = None
         if mode == "rnd":
             auxiliary = Distillation(reference_size).to(device)

@@ -68,6 +68,7 @@ def _policies(paths, device):
             config["max_steps"],
             config["stall_steps"],
             config.get("down_button", False),
+            config.get("controls"),
             tuple(data["config"].get("intrinsic", {}).get("reference_size", data["shape"])),
             data["actions"],
         )

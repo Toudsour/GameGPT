@@ -1,10 +1,33 @@
 # GameGPT
 
-一个从游戏画面和历史按键学习操作的因果 Transformer。当前以 NES 版《Super Mario Bros.》为实验环境。发布版只保留[一份模型权重](checkpoints/best.pt)，32 关共用同一个网络。
+GameGPT 使用游戏画面与历史按键预测下一次操作。当前实验在 NES 版《Super Mario Bros.》上进行，32 关共用一份网络权重。
 
-**在训练见过的原始开局上，模型从标题画面连续通过 32 关，执行 11,307 次决策，结束时保留 3 条命。** 换用 128 个保留开局，完整通关为 0/128，最远连续通过 5 关。模型对开局变化仍然敏感。
+## 研究模型
 
-[训练过程](docs/training.md) · [指标汇总](results/summary.json) · [逐关结果](results/stages.csv) · [权重校验](checkpoints/SHA256SUMS)
+**在 128 个保留开局中，研究模型有 36 次从标题画面连续打完 32 关，原始发布模型为 0 次。** 两者都在训练见过的原始开局连续全通。推理使用实时画面与按键历史，不提供关卡编号、动作脚本、读档或重试。
+
+| 同一组保留开局 | 发布模型 | 研究模型 |
+| --- | ---: | ---: |
+| 连续全通 | 0/128 | 36/128（28.1%） |
+| 平均连续通过 | 0.63 关 | 9.97 关 |
+| 每关独立启动 | 1,038/4,096（25.34%） | 1,332/4,096（32.52%） |
+| 至少成功一次的独立关卡 | 26/32 | 30/32 |
+
+研究模型保留 56 × 60 灰度输入、8 步上下文和 CNN，采用包含 ↑、↓ 及单独 B 的 14 类控制器。关键进展来自搜索和复核不同开局的成功轨迹、学习起步时机以及复习容易选错的动作。独立测试中 7-1 和 8-3 仍为 0/128，关中丢失一次输入的压力测试也出现退步。
+
+仓库内的研究权重为 `checkpoints/mario-research.pt`，配对验收结果在 `results/mario-research.json`。准备好下文所述依赖和本地 ROM 后，用以下命令运行。
+
+~~~bash
+uv run --frozen gamegpt campaign --checkpoint checkpoints/mario-research.pt --device cuda
+~~~
+
+[研究结论与分步记录](docs/mario-research.md) · [实验复现](docs/mario-experiments.md) · [计划与验收标准](docs/mario-research-plan.md) · [14 动作配置](configs/research.yaml)
+
+## 原始发布模型
+
+保留[原始权重](checkpoints/best.pt)和命令行默认行为，便于复核既有基线。原始模型从训练见过的开局全通时执行 11,307 次决策，结束时保留 3 条命。在保留开局最远连续通过 5 关。下面的成绩、复现和单模型打包命令对应原始发布模型。
+
+[原始训练过程](docs/training.md) · [发布指标](results/summary.json) · [逐关结果](results/stages.csv) · [权重校验](checkpoints/SHA256SUMS)
 
 ## 快速运行
 

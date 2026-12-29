@@ -9,13 +9,10 @@ import numpy as np
 import stable_retro as retro
 from PIL import Image
 
+from .controls import ACTIONS as ACTIONS
+from .controls import action_layout
+
 ROM_SHA256 = "f61548fdf1670cffefcc4f0b7bdcdd9eaba0c226e3b74f8666071496988248de"
-# Symmetric directions, each with every combination of the two face buttons.
-ACTIONS = tuple(
-    tuple(b for b in (direction, *buttons) if b)
-    for direction in ("", "RIGHT", "LEFT")
-    for buttons in ((), ("A",), ("B",), ("A", "B"))
-)
 PROFILES = ("idle", "forward", "backward", "jump")
 NATIVE = (224, 240)
 REFERENCE = (56, 60)
@@ -29,13 +26,32 @@ def rom_path(default):
     return path
 
 
-def grayscale(rgb, native=False):
+def grayscale(rgb, native=False, size=REFERENCE):
     image = Image.fromarray(rgb).convert("L")
     if native:
         if image.size != NATIVE[::-1]:
             raise RuntimeError("Unexpected native video size")
         return np.asarray(image)
-    return np.asarray(image.resize(REFERENCE[::-1], Image.Resampling.BOX))
+    return np.asarray(image.resize(size[::-1], Image.Resampling.BOX))
+
+
+def image_shape(native, image_size):
+    if native and image_size is not None:
+        raise ValueError("Choose either native or image_size")
+    if image_size is None:
+        return NATIVE if native else REFERENCE
+    if (
+        not isinstance(image_size, (list, tuple))
+        or len(image_size) != 2
+        or any(type(n) is not int or n < 1 for n in image_size)
+    ):
+        raise ValueError("image_size must contain positive height and width")
+    return tuple(image_size)
+
+
+def button_masks(actions):
+    names = retro.get_system_info("Nes")["buttons"]
+    return {a: np.array([b in a for b in names], np.uint8) for a in (*actions, ("START",))}
 
 
 def start_cases(split: str) -> list[dict]:
@@ -78,10 +94,13 @@ TRAIN_IDLE_FRAMES = 20
 class Screen:
     """Start a fresh console, apply a predetermined prefix and return only pixels."""
 
-    action_space = gym.spaces.Discrete(len(ACTIONS))
     observation_space = gym.spaces.Box(0, 255, (56, 60), dtype=np.uint8)
 
-    def __init__(self, rom, repeat=6, native=False):
+    def __init__(
+        self, rom, repeat=6, native=False, controls=None, down_button=False, image_size=None
+    ):
+        self.actions = action_layout(down_button, controls)
+        self.action_space = gym.spaces.Discrete(len(self.actions))
         path = rom_path(rom)
         if sha256(path.read_bytes()).hexdigest() != ROM_SHA256:
             raise ValueError("Unsupported ROM revision")
@@ -90,12 +109,9 @@ class Screen:
         self.rom = str(path)
         self.repeat = repeat
         self.native = native
-        if native:
-            self.observation_space = gym.spaces.Box(0, 255, NATIVE, dtype=np.uint8)
-        names = retro.get_system_info("Nes")["buttons"]
-        self.masks = {
-            a: np.array([b in a for b in names], np.uint8) for a in (*ACTIONS, ("START",))
-        }
+        self.image_size = image_shape(native, image_size)
+        self.observation_space = gym.spaces.Box(0, 255, self.image_size, dtype=np.uint8)
+        self.masks = button_masks(self.actions)
         self.core = None
 
     def _press(self, buttons, count):
@@ -104,7 +120,7 @@ class Screen:
             self.core.step()
 
     def _pixels(self):
-        return grayscale(self.core.get_screen(), self.native)
+        return grayscale(self.core.get_screen(), self.native, self.image_size)
 
     def _enter(self):
         self._press(("START",), 4)
@@ -125,7 +141,9 @@ class Screen:
         return self._pixels(), {}
 
     def frame(self, action):
-        self._press(ACTIONS[action], self.repeat)
+        if not self.action_space.contains(action):
+            raise ValueError(f"Unknown action {action}")
+        self._press(self.actions[action], self.repeat)
         return self._pixels()
 
     def close(self):
