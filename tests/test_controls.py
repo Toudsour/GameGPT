@@ -1,46 +1,49 @@
-"""Controller layouts, visual input and model compatibility."""
+"""Controller layouts, visual inputs and model architecture presets."""
 
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
-from gamegpt.cli import get_config
-from gamegpt.envs import make, make_screen
+from gamegpt.algorithms.rl_trainer import initialize_policy
+from gamegpt.config import MODEL_PRESETS, apply_preset, load_config
+from gamegpt.envs import make_env, make_pixel_env
 from gamegpt.envs.controls import (
-    FULL,
+    FULL_ACTIONS,
     LAYOUTS,
     action_layout,
     layout_for,
-    remap,
+    remap_controls,
     validate_interface,
 )
-from gamegpt.envs.mario import start_cases
-from gamegpt.model import Agent, joint_logits
-from gamegpt.research.offline import DESIGNS, design
-from gamegpt.training.trainer import expand_controller
+from gamegpt.envs.openings import eval_openings, resolve_image_shape
+from gamegpt.models import Agent, joint_logits
 
 
 def test_layout_and_factorized_marginals():
-    assert len(set(FULL)) == 36
-    assert set(LAYOUTS["standard14"]) < set(FULL)
+    assert len(set(FULL_ACTIONS)) == 36
+    assert set(LAYOUTS["standard14"]) < set(FULL_ACTIONS)
     assert set(action_layout(True)) < set(LAYOUTS["standard14"])
-    for keys in FULL:
+    for keys in FULL_ACTIONS:
         assert not {"UP", "DOWN"} <= set(keys)
         assert not {"LEFT", "RIGHT"} <= set(keys)
         assert not set(keys) & {"START", "SELECT"}
     with pytest.raises(ValueError):
         action_layout(True, "standard14")
     with pytest.raises(ValueError):
-        remap(action_layout(True), action_layout())
+        remap_controls(action_layout(True), action_layout())
+    with pytest.raises(ValueError):
+        validate_interface({"name": "mario", "controls": "standard14"}, 12, {})
     x = torch.randn(5, 10, requires_grad=True)
     joint = joint_logits(x).softmax(-1)
     for i, values in enumerate(
         product(("", "RIGHT", "LEFT"), ("", "UP", "DOWN"), ("", "A"), ("", "B"))
     ):
-        assert FULL[i] == tuple(filter(None, values))
+        assert FULL_ACTIONS[i] == tuple(filter(None, values))
     for axis, head in enumerate(x.split((3, 3, 2, 2), -1)):
         reduced = joint.view(5, 3, 3, 2, 2).movedim(1 + axis, 1).flatten(2).sum(-1)
         torch.testing.assert_close(reduced, head.softmax(-1))
@@ -48,35 +51,15 @@ def test_layout_and_factorized_marginals():
     assert torch.all(x.grad.abs().sum(0) > 0)
 
 
-def test_transfer_maps_physical_buttons_and_padding():
-    torch.manual_seed(314)
-    old = Agent((16, 16), 12, 3, 32, 1, 2)
-    new = Agent((16, 16), 14, 3, 32, 1, 2)
-    before = action_layout(True)
-    after = LAYOUTS["standard14"]
-    new.load_state_dict(expand_controller(old.state_dict(), before, after))
-    index = torch.tensor(remap(before, after))
-    assert index[2] == 12
-    previous = torch.tensor([[-2, -1, 2], [3, 7, 2]])
-    images = torch.randint(0, 255, (2, 3, 16, 16), dtype=torch.uint8)
-    a, v = old(images, previous)
-    b, w = new(images, torch.where(previous < 0, previous, index[previous]))
-    torch.testing.assert_close(a, b[:, index])
-    torch.testing.assert_close(v, w)
-    assert torch.equal(index[a.argmax(1)], b.argmax(1))
-    with pytest.raises(ValueError):
-        validate_interface({"name": "mario", "controls": "standard14"}, 12, {})
-
-
 @pytest.mark.rom
 @pytest.mark.parametrize("controls", ["standard14", "full36"])
 def test_same_controller_masks_in_both_interfaces(controls):
-    cfg = get_config(Path("configs/research.yaml"))["env"]
+    cfg = load_config(Path("configs/ppo.yaml"))["env"]
     cfg["controls"] = controls
     if not Path(cfg["rom"]).is_file():
         pytest.skip("Local ROM required")
-    display = make_screen({k: cfg[k] for k in ("name", "rom", "controls")})
-    with make(cfg) as game:
+    display = make_pixel_env({k: cfg[k] for k in ("name", "rom", "controls")})
+    with make_env(cfg) as game:
         assert game.action_space.n == display.action_space.n == len(layout_for(cfg))
         assert game.actions == display.actions
         for keys in game.actions:
@@ -85,36 +68,35 @@ def test_same_controller_masks_in_both_interfaces(controls):
     display.close()
 
 
-def test_model_designs_and_vit_spatial_attention():
-    cfg = get_config(Path("configs/research.yaml"))
-    for name in DESIGNS:
-        candidate = design(cfg, name)
+def test_model_presets_and_vit_spatial_attention():
+    cfg = load_config(Path("configs/ppo.yaml"))
+    for name in MODEL_PRESETS:
+        candidate = apply_preset(cfg, name)
         env = candidate["env"]
         with torch.device("meta"):
             net = Agent(env.get("image_size", (56, 60)), len(layout_for(env)), **candidate["model"])
         assert sum(p.numel() for p in net.parameters()) < 51_000_000
-    assert "initialize" in cfg["train"]
-    m = Agent((56, 60), 36, 2, 32, 1, 2, encoder="vit", factorized=True)
-    y, v = m(torch.randint(255, (3, 2, 56, 60)), torch.tensor([[-1, 0], [-2, -1], [4, 8]]))
+    model = Agent((56, 60), 36, 2, 32, 1, 2, encoder="vit", factorized=True)
+    y, v = model(torch.randint(255, (3, 2, 56, 60)), torch.tensor([[-1, 0], [-2, -1], [4, 8]]))
     (y.sum() + v.sum()).backward()
-    assert y.shape == (3, 36) and torch.isfinite(m.vision.patch.weight.grad).all()
-    assert not m.vision.layers[0].causal and m.blocks[0].causal
+    assert y.shape == (3, 36) and torch.isfinite(model.vision.patch.weight.grad).all()
+    assert not model.vision.layers[0].causal and model.blocks[0].causal
 
 
-def test_new_configs_keep_vertical_buttons_and_legacy_sources():
-    for stem in ("mario", "rnd", "goals", "control", "dynamics", "research"):
-        cfg = get_config(Path(f"configs/{stem}.yaml"))
+def test_configs_use_standard14_controls():
+    for stem in (
+        "ppo",
+        "intrinsic_episodic",
+        "intrinsic_rnd",
+        "intrinsic_goals",
+        "intrinsic_control",
+        "intrinsic_dynamics",
+    ):
+        cfg = load_config(Path(f"configs/{stem}.yaml"))
         assert layout_for(cfg["env"]) == LAYOUTS["standard14"]
-    assert layout_for(get_config(Path("configs/all-stages.yaml"))["env"]) == LAYOUTS["release12"]
-    assert layout_for(get_config(Path("configs/legacy.yaml"))["env"]) == LAYOUTS["legacy12"]
 
 
-def test_expansion_is_not_implicit_for_equal_sized_incompatible_tables(tmp_path):
-    from hashlib import sha256
-    from types import SimpleNamespace
-
-    from gamegpt.training.trainer import initialize_policy
-
+def test_initialize_rejects_incompatible_control_layouts(tmp_path):
     model = Agent((8, 8), 12, 3, 16, 1, 2)
     config = dict(env=dict(name="mario"), model=dict(context=3, width=16, layers=1, heads=2))
     path = tmp_path / "incompatible.pt"
@@ -129,69 +111,36 @@ def test_expansion_is_not_implicit_for_equal_sized_incompatible_tables(tmp_path)
 
 
 def test_image_shape_is_consistent_and_explicit():
-    from gamegpt.envs.mario_screen import image_shape
-
-    assert image_shape(False, None) == (56, 60)
-    assert image_shape(False, [112, 120]) == (112, 120)
-    assert image_shape(True, None) == (224, 240)
+    assert resolve_image_shape(False, None) == (56, 60)
+    assert resolve_image_shape(False, [112, 120]) == (112, 120)
+    assert resolve_image_shape(True, None) == (224, 240)
     for native, shape in ((True, [1, 1]), (False, []), (False, [1, -2]), (False, [1.5, 2])):
         with pytest.raises(ValueError):
-            image_shape(native, shape)
+            resolve_image_shape(native, shape)
 
 
 @pytest.mark.rom
-def test_higher_resolution_matches_screen_and_scored_interface():
-    cfg = get_config(Path("configs/mario.yaml"))["env"]
+def test_higher_resolution_matches_pixel_and_scored_interface():
+    cfg = load_config(Path("configs/intrinsic_episodic.yaml"))["env"]
     if not Path(cfg["rom"]).is_file():
         pytest.skip("Requires local ROM")
     cfg = dict(cfg, image_size=[112, 120])
-    base = start_cases("base")[0]
-    with make(cfg) as env:
+    base = eval_openings("base")[0]
+    with make_env(cfg) as env:
         first = env.reset(options=base)[0]
         frame = env.step(12)[0]
         assert frame.shape == (112, 120)
-    display = make_screen(cfg)
+    display = make_pixel_env(cfg)
     try:
         np.testing.assert_array_equal(display.reset(options=base)[0], first)
-        np.testing.assert_array_equal(display.frame(12), frame)
+        np.testing.assert_array_equal(display.step_frame(12), frame)
     finally:
         display.close()
 
 
-def test_suppressing_a_direction_leaves_all_other_scores_and_weights_intact():
-    from gamegpt.research.buttons import Masked
-
-    model = Agent((8, 8), 36, 3, 32, 1, 2, factorized=True)
-    tokens = torch.randn(4, 3, 32)
-    down = [i for i, keys in enumerate(FULL) if "DOWN" in keys]
-    keep = [i for i in range(36) if i not in down]
-    scores, _ = model.decide(tokens)
-    masked, _ = Masked(model, down).decide(tokens)
-    assert torch.isneginf(masked[:, down]).all()
-    torch.testing.assert_close(scores[:, keep], masked[:, keep])
-    torch.testing.assert_close(scores, model.decide(tokens)[0])
-
-
 def test_remap_matches_physical_chords_regardless_of_key_order():
-    assert remap((("A", "RIGHT"), ()), ((), ("RIGHT", "A"))) == (1, 0)
+    assert remap_controls((("A", "RIGHT"), ()), ((), ("RIGHT", "A"))) == (1, 0)
     with pytest.raises(ValueError, match="duplicate"):
-        remap((("A", "B"),), (("A", "B"), ("B", "A")))
+        remap_controls((("A", "B"),), (("A", "B"), ("B", "A")))
     with pytest.raises(ValueError, match="DOWN"):
-        remap((("DOWN",),), ((), ("UP",)))
-
-
-def test_a_lost_input_updates_the_history_with_the_executed_control():
-    from gamegpt.inference import GreedyPolicy
-    from gamegpt.research.buttons import DropInput
-
-    net = Agent((8, 8), 14, 2, 16, 1, 2)
-    with torch.no_grad():
-        net.policy.bias[6] = 20
-    intervention = DropInput(net, 0, 2)
-    policy = GreedyPolicy(intervention, 2, "cpu")
-    observation = np.zeros((2, 8, 8), np.uint8)
-    assert policy.act(observation) == [6, 6]
-    assert policy.act(observation) == [0, 0]
-    assert intervention.affected == [True, True]
-    assert policy.previous.tolist() == [[0], [0]]
-    assert policy.act(observation) == [6, 6]
+        remap_controls((("DOWN",),), ((), ("UP",)))

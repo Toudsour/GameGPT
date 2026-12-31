@@ -1,0 +1,29 @@
+env:
+  name: mario
+  controls: standard14
+  rom: games/super-mario-bros/Super Mario Bros. (World).nes
+  repeat: 6
+model:
+  context: 8
+  width: 256
+  layers: 4
+  heads: 4
+intrinsic:
+  method: goals
+  scale: 0.12
+train:
+  seed: 314159
+  envs: 32
+  horizon: 320
+  minibatch: 512
+  epochs: 3
+  updates: 150
+  learning_rate: 0.00015
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip: 0.15
+  target_kl: 0.025
+  entropy: 0.012
+  value_weight: 0.5
+  grad_clip: 0.5
+  save_every: 10

@@ -1,40 +1,56 @@
+"""Pixel-only intrinsic motivation algorithms and compact rollout helpers."""
+
 import copy
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 
-from gamegpt.cli import get_config
-from gamegpt.envs import make_screen
-from gamegpt.envs.mario_screen import start_cases
-from gamegpt.training.explore import run
-from gamegpt.training.intrinsic import Distillation, coverage, features
+from gamegpt.algorithms.intrinsic import (
+    RND,
+    ForwardDynamics,
+    VisualGoalBank,
+    downsample_features,
+    episodic_novelty,
+)
+from gamegpt.algorithms.pixel_rl import (
+    collect_compact_rollout,
+    history_windows,
+    reconcile_metrics,
+    train_pixel_rl,
+)
+from gamegpt.algorithms.ppo import chunked_forward
+from gamegpt.config import load_config
+from gamegpt.envs import make_env, make_pixel_env
+from gamegpt.envs.openings import TRAIN_IDLE_FRAMES, eval_openings, sample_training_opening
+from gamegpt.models import Agent, reduce_gray
 
 
-def test_coverage_is_causal_and_position_agnostic():
+def test_episodic_novelty_is_causal_and_position_agnostic():
     torch.manual_seed(1)
     frames = torch.rand(15, 3, 12)
     frames[4] = frames[0]
-    score = coverage(frames)
+    score = episodic_novelty(frames)
     assert score.shape == (14, 3)
     assert score[3].eq(0).all()
-    torch.testing.assert_close(coverage(frames[:7]), score[:6])
-    torch.testing.assert_close(coverage(frames.flip(-1)), score)
-    torch.testing.assert_close(coverage(frames[:, :1]), score[:, :1])
-    assert coverage(torch.ones_like(frames)).eq(0).all()
+    torch.testing.assert_close(episodic_novelty(frames[:7]), score[:6])
+    torch.testing.assert_close(episodic_novelty(frames.flip(-1)), score)
+    torch.testing.assert_close(episodic_novelty(frames[:, :1]), score[:, :1])
+    assert episodic_novelty(torch.ones_like(frames)).eq(0).all()
     assert score.min() >= 0 and score.max() <= 1
 
 
 def test_rnd_scores_before_training_and_never_changes_target():
     torch.manual_seed(2)
-    net = Distillation((16, 12))
-    x = features(torch.randint(0, 256, (9, 3, 16, 12), dtype=torch.uint8))
+    net = RND((16, 12))
+    x = downsample_features(torch.randint(0, 256, (9, 3, 16, 12), dtype=torch.uint8))
     before = copy.deepcopy(net.state_dict())
     with torch.no_grad():
-        error = net.error(x[1:].flatten(0, 1))
+        error = net.prediction_error(x[1:].flatten(0, 1))
     opt = torch.optim.Adam(net.predictor.parameters())
-    bonus, _ = net.score_then_fit(x, opt)
+    bonus, _ = net.score_and_update(x, opt)
     torch.testing.assert_close(bonus.flatten(), (error / error.mean()).clamp_max(5))
     for key, tensor in net.state_dict().items():
         if key.startswith("target."):
@@ -42,8 +58,8 @@ def test_rnd_scores_before_training_and_never_changes_target():
     assert not torch.equal(net.predictor[0].weight, before["predictor.0.weight"])
 
 
-def test_screen_adapter_cannot_access_memory_or_saved_state(monkeypatch):
-    import gamegpt.envs.mario_screen as screen_module
+def test_pixel_env_cannot_access_memory_or_saved_state(monkeypatch):
+    import gamegpt.envs.mario as mario_module
 
     class Camera:
         def __init__(self, path):
@@ -58,20 +74,20 @@ def test_screen_adapter_cannot_access_memory_or_saved_state(monkeypatch):
         def get_screen(self):
             return np.full((224, 240, 3), self.frames % 256, np.uint8)
 
-    config = get_config(Path("configs/rnd.yaml"))["env"]
+    config = load_config(Path("configs/intrinsic_rnd.yaml"))["env"]
     if not Path(config["rom"]).is_file():
         pytest.skip("Requires local ROM header")
-    monkeypatch.setattr(screen_module.retro, "RetroEmulator", Camera)
+    monkeypatch.setattr(mario_module.retro, "RetroEmulator", Camera)
 
     def reject(*args):
-        raise AssertionError("GameData is forbidden on the training path")
+        raise AssertionError("GameData is forbidden on the pixel-only training path")
 
-    monkeypatch.setattr(screen_module.retro.data, "GameData", reject)
-    screen = make_screen(config)
-    initial, meta = screen.reset(options=start_cases("base")[0])
+    monkeypatch.setattr(mario_module.retro.data, "GameData", reject)
+    screen = make_pixel_env(config)
+    initial, meta = screen.reset(options=eval_openings("base")[0])
     assert meta == {}
     for i in range(400):
-        frame = screen.frame(i % screen.action_space.n)
+        frame = screen.step_frame(i % screen.action_space.n)
         assert np.all(frame == (int(initial[0, 0]) + 6 * (i + 1)) % 256)
     assert not hasattr(screen, "step") and not hasattr(screen, "snapshot")
     screen.close()
@@ -80,17 +96,16 @@ def test_screen_adapter_cannot_access_memory_or_saved_state(monkeypatch):
 @pytest.mark.rom
 @pytest.mark.parametrize("method", ["rnd", "episodic", "dynamics", "control", "goals"])
 def test_fixed_budget_resume_no_emulator_state(tmp_path, method):
-    name = "mario" if method == "episodic" else method
-    cfg = get_config(Path(f"configs/{name}.yaml"))
+    cfg = load_config(Path(f"configs/intrinsic_{method}.yaml"))
     if not Path(cfg["env"]["rom"]).is_file():
         pytest.skip("Requires local ROM")
     cfg["model"].update(width=32, heads=2, layers=1, context=3)
     cfg["train"].update(envs=2, horizon=8, minibatch=8, epochs=1, updates=2, save_every=1)
-    run(cfg, tmp_path / "full", "cpu")
+    train_pixel_rl(cfg, tmp_path / "full", "cpu")
     cfg["train"]["updates"] = 1
-    run(cfg, tmp_path / "resumed", "cpu")
+    train_pixel_rl(cfg, tmp_path / "resumed", "cpu")
     cfg["train"]["updates"] = 2
-    run(cfg, tmp_path / "resumed", "cpu", tmp_path / "resumed/latest.pt")
+    train_pixel_rl(cfg, tmp_path / "resumed", "cpu", tmp_path / "resumed/latest.pt")
     a, b = [
         torch.load(tmp_path / name / "latest.pt", weights_only=True) for name in ("full", "resumed")
     ]
@@ -105,76 +120,25 @@ def test_fixed_budget_resume_no_emulator_state(tmp_path, method):
 
 
 def test_dynamics_uses_only_causal_features_and_scores_before_fit():
-    from gamegpt.training.intrinsic import Dynamics
-
     x = torch.rand(9, 3, 48)
     actions = torch.randint(0, 5, (24,))
-    model = Dynamics((12, 16), 5)
+    model = ForwardDynamics((12, 16), 5)
     opt = torch.optim.Adam(model.parameters(), lr=0.001)
     delta = x[1:] - x[:-1]
     previous = torch.cat((torch.zeros_like(x[:1]), delta[:-1]), dim=0)
     context = torch.cat((x[:-1] - 0.5, previous), -1).flatten(0, 1) * 4
-    active, passive = model.errors(context, actions, delta.flatten(0, 1) * 4)
-    a2, b2 = model.errors(context, (actions + 1) % 5, delta.flatten(0, 1) * 4)
+    active, passive = model.prediction_errors(context, actions, delta.flatten(0, 1) * 4)
+    a2, b2 = model.prediction_errors(context, (actions + 1) % 5, delta.flatten(0, 1) * 4)
     torch.testing.assert_close(passive, b2)
     assert not torch.equal(active, a2)
-    novelty = coverage(x)
-    bonus, stats = model.score_then_fit(x, actions, novelty, opt, True)
+    novelty = episodic_novelty(x)
+    bonus, stats = model.score_and_update(x, actions, novelty, opt, use_controllability=True)
     assert not bonus.requires_grad and bonus.shape == (8, 3)
     assert stats["forecast_mse"] == pytest.approx(active.detach().mean().item())
     assert torch.isfinite(bonus).all() and bonus.min() >= 0
 
 
-def test_visual_selection_uses_lower_tail_and_rejects_legacy(tmp_path):
-    from gamegpt.training.selection import read_candidate, visual_rank
-
-    assert visual_rank([1, 2, 3, 4])["rank"] == 1.75
-    assert visual_rank([4, 1, 3, 2])["rank"] == 1.75
-    legacy = tmp_path / "legacy.pt"
-    torch.save(dict(model={}, config=dict(env={})), legacy)
-    with pytest.raises(ValueError):
-        read_candidate(legacy)
-    torch.save(
-        dict(model={}, config=dict(env={}, intrinsic={}), source="pixels", optimizer={}), legacy
-    )
-    with pytest.raises(ValueError):
-        read_candidate(legacy)
-
-
-@pytest.mark.rom
-def test_rank_is_independent_of_scored_env_and_preserves_policy(tmp_path, monkeypatch):
-    from gamegpt.envs import make
-    from gamegpt.envs.mario import Env
-    from gamegpt.inference import load_policy
-    from gamegpt.training.selection import rank
-
-    cfg = get_config(Path("configs/rnd.yaml"))
-    if not Path(cfg["env"]["rom"]).is_file():
-        pytest.skip("Requires local ROM")
-    cfg["model"].update(width=32, heads=2, layers=1, context=3)
-    cfg["train"].update(envs=2, horizon=4, minibatch=8, epochs=1, updates=1, save_every=1)
-    run(cfg, tmp_path / "run", "cpu")
-    source = tmp_path / "run/policy-000001.pt"
-
-    def fail(*a, **kw):
-        raise AssertionError("The old reward cannot run")
-
-    monkeypatch.setattr(Env, "_legacy_reward", fail)
-    payload = source.read_bytes()
-    ranked = rank([source], tmp_path / "selection", "cpu", 4, 4)
-    assert len(ranked["candidates"][0]["scores"]) == 4
-    assert (tmp_path / "selection/best.pt").read_bytes() == payload
-    model, config, digest = load_policy(source, "cpu")
-    assert ranked["winner"] == digest and config["monitor_only"]
-    with make(config) as evaluator:
-        evaluator.reset(options=start_cases("base")[0])
-        _, r, *_ = evaluator.step(1)
-        assert r == 0
-
-
 def test_metric_recovery_preserves_only_committed_updates(tmp_path):
-    from gamegpt.training.explore import reconcile_metrics
-
     path = tmp_path / "metrics.jsonl"
     ok = '{"iteration":1}\n'
     extra = '{"iteration":2}\n{"iteration":'
@@ -184,55 +148,122 @@ def test_metric_recovery_preserves_only_committed_updates(tmp_path):
     assert (tmp_path / "interrupted.jsonl").read_text() == extra
 
 
+@pytest.mark.parametrize("size", [(28, 30), (56, 60), (112, 120)])
+def test_gray_matches_original_resize_exactly(size):
+    rng = np.random.default_rng(901)
+    x = rng.integers(0, 256, (4, 224, 240), dtype=np.uint8)
+    expected = np.stack(
+        [np.asarray(Image.fromarray(frame).resize(size[::-1], Image.Resampling.BOX)) for frame in x]
+    )
+    actual = reduce_gray(torch.from_numpy(x), size)
+    np.testing.assert_array_equal(actual.numpy(), expected)
+    with pytest.raises(ValueError):
+        reduce_gray(torch.from_numpy(x), (13, 17))
+
+
+@pytest.mark.parametrize("context", [1, 4, 16, 32])
+def test_chunked_attention_logits_gradients_and_boundaries(context):
+    torch.manual_seed(7)
+    envs, t, h, w = 3, 12, 14, 15
+    model = Agent((28, 30), 5, context, 32, 2, 2, input_size=(h, w), visual_grid=(4, 4))
+    video = torch.randint(0, 256, (t, envs, h, w), dtype=torch.uint8)
+    inputs = torch.randint(0, 5, (t, envs))
+    inputs[0] = -1
+    frames = history_windows(video, context, 0)
+    prev = history_windows(inputs, context, -2)
+    for time in (0, 3, 11):
+        for i in range(envs):
+            actual = frames[time * envs + i]
+            real = video[max(0, time - context + 1) : time + 1, i]
+            assert torch.equal(actual[-len(real) :], real)
+            assert not actual[: -len(real)].count_nonzero()
+            assert prev[time * envs + i, : -len(real)].eq(-2).all()
+    ids = torch.arange(t * envs).reshape(t, envs).T.reshape(-1, 4)[[4, 0, 2, 7]]
+    a, b = model(frames[ids.flatten()], prev[ids.flatten()])
+    (a.sum() + b.sum()).backward()
+    grads = {name: p.grad.clone() for name, p in model.named_parameters()}
+    model.zero_grad()
+    c, d = chunked_forward(model, frames, prev, ids)
+    (c.sum() + d.sum()).backward()
+    torch.testing.assert_close(a, c)
+    torch.testing.assert_close(b, d)
+    for name, p in model.named_parameters():
+        torch.testing.assert_close(p.grad, grads[name], rtol=1e-4, atol=3e-5)
+
+
+def test_chunk_windows_do_not_mix_episodes_or_inflate_storage():
+    x = torch.arange(64 * 4 * 16 * 16).reshape(64, 4, 16, 16)
+    windows = history_windows(x, 32, 0)
+    assert windows.shape == (256, 32, 16, 16)
+    assert windows.untyped_storage().nbytes() == (64 + 31) * 4 * 16 * 16 * x.element_size()
+    assert torch.equal(windows[128, :, 0, 0], x[1:33, 0, 0, 0])
+
+
+def test_score_sensor_independent_of_input_size():
+    class Camera:
+        count = 2
+
+        def reset(self, seed):
+            self.rng = np.random.default_rng(seed)
+            return self.step_frames([])
+
+        def step_frames(self, actions):
+            return self.rng.integers(256, size=(2, 32, 48), dtype=np.uint8)
+
+    videos = []
+    for size in ((8, 12), (16, 24), (32, 48)):
+        model = Agent((32, 48), 5, 4, 32, 1, 2, input_size=size, visual_grid=(2, 3))
+        batch, values, video = collect_compact_rollout(
+            Camera(), model, torch.device("cpu"), 0, 7, (16, 24)
+        )
+        assert batch[0].shape == (14, 4, *size) and values.shape == (7, 2)
+        videos.append(video)
+    assert torch.equal(videos[0], videos[1]) and torch.equal(videos[0], videos[2])
+
+
 @pytest.mark.rom
 def test_controller_boot_matches_reference_images():
-    from gamegpt.envs import make
-
-    config = get_config(Path("configs/mario.yaml"))["env"]
+    config = load_config(Path("configs/intrinsic_episodic.yaml"))["env"]
     if not Path(config["rom"]).is_file():
         pytest.skip("Requires local ROM")
-    cases = start_cases("base") + start_cases("dev")[:4]
+    cases = eval_openings("base") + eval_openings("dev")[:4]
     reference = []
-    with make(dict(config, monitor_only=True)) as ref:
+    with make_env(dict(config, monitor_only=True)) as ref:
         for case in cases:
             first, _ = ref.reset(options=case)
             reference.append([first] + [ref.step(a)[0] for a in (1, 3, 6, 10, 0)])
-    screen = make_screen(config)
+    screen = make_pixel_env(config)
     try:
         for case, expected in zip(cases, reference, strict=True):
             first, info = screen.reset(options=case)
             assert info == {}
-            actual = [first] + [screen.frame(a) for a in (1, 3, 6, 10, 0)]
+            actual = [first] + [screen.step_frame(a) for a in (1, 3, 6, 10, 0)]
             np.testing.assert_array_equal(actual, expected)
     finally:
         screen.close()
 
 
 def test_idle_offset_preserves_training_split():
-    from gamegpt.envs.mario_screen import TRAIN_IDLE_FRAMES, training_start
-
     rng = np.random.default_rng(98)
-    phases = {(TRAIN_IDLE_FRAMES + training_start(rng)["frames"]) % 4 for _ in range(1024)}
+    phases = {(TRAIN_IDLE_FRAMES + sample_training_opening(rng)["frames"]) % 4 for _ in range(1024)}
     assert phases == {0, 1}
     assert all(
-        c["frames"] % 4 not in phases for split in ("dev", "test") for c in start_cases(split)
+        c["frames"] % 4 not in phases for split in ("dev", "test") for c in eval_openings(split)
     )
 
 
 def test_goal_reward_only_uses_previously_reached_images():
-    from gamegpt.training.intrinsic import VisualGoals
-
-    goals = VisualGoals((8, 8), capacity=8, per_session=4)
+    goals = VisualGoalBank((8, 8), capacity=8, per_session=4)
     video = torch.rand(10, 16, 16)
-    novelty = coverage(video)
-    first, metrics = goals.score_then_store(video, novelty)
+    novelty = episodic_novelty(video)
+    first, metrics = goals.score_and_store(video, novelty)
     torch.testing.assert_close(first, novelty)
     assert metrics["goal_count"] == 0 and int(goals.filled) == 8
     assert all((video[1:].flatten(0, 1) == g).all(1).any() for g in goals.bank)
     old = copy.deepcopy(goals)
-    second, metrics = goals.score_then_store(video, novelty)
+    second, metrics = goals.score_and_store(video, novelty)
     assert metrics["goal_count"] == 8 and metrics["goal_gain"] > 0
     assert torch.isfinite(second).all()
     constant = video[:1].expand_as(video)
-    no_gain, _ = old.score_then_store(constant, coverage(constant))
+    no_gain, _ = old.score_and_store(constant, episodic_novelty(constant))
     assert no_gain.count_nonzero() == 0

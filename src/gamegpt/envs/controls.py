@@ -1,4 +1,4 @@
-"""Stable NES control vocabularies. Indices in old policies have two meanings."""
+"""Stable NES controller action vocabularies and remapping."""
 
 from itertools import product
 
@@ -6,15 +6,15 @@ HORIZONTAL = ("", "RIGHT", "LEFT")
 VERTICAL = ("", "UP", "DOWN")
 FACES = ((), ("A",), ("B",), ("A", "B"))
 ACTIONS = tuple(tuple(filter(None, (d, *buttons))) for d, buttons in product(HORIZONTAL, FACES))
-# Last axis changes fastest, matching the joint logits of the factorized policy.
-FULL = tuple(
+# Last axis changes fastest, matching joint_logits() of the factorized policy.
+FULL_ACTIONS = tuple(
     tuple(filter(None, keys)) for keys in product(HORIZONTAL, VERTICAL, ("", "A"), ("", "B"))
 )
 LAYOUTS = {
     "legacy12": ACTIONS,
     "release12": tuple(("DOWN",) if keys == ("B",) else keys for keys in ACTIONS),
     "standard14": (*ACTIONS, ("DOWN",), ("UP",)),
-    "full36": FULL,
+    "full36": FULL_ACTIONS,
 }
 
 
@@ -27,12 +27,12 @@ def action_layout(down_button=False, controls=None):
     return LAYOUTS[name]
 
 
-def layout_for(env):
-    return action_layout(env.get("down_button", False), env.get("controls"))
+def layout_for(env_config):
+    return action_layout(env_config.get("down_button", False), env_config.get("controls"))
 
 
-def remap(source, target):
-    """Map by physical buttons. No missing key may silently turn into a different one."""
+def remap_controls(source, target):
+    """Map action indices by physical button sets."""
     lookup = {frozenset(keys): i for i, keys in enumerate(target)}
     if len(lookup) != len(target):
         raise ValueError("Target has duplicate control combinations")
@@ -42,8 +42,8 @@ def remap(source, target):
         raise ValueError(f"Missing control combination: {sorted(error.args[0])}") from error
 
 
-def validate_interface(env, actions, model):
-    if env["name"] == "mario" and len(layout_for(env)) != actions:
+def validate_interface(env_config, actions, model_config):
+    if env_config["name"] == "mario" and len(layout_for(env_config)) != actions:
         raise ValueError("Controller layout does not match action count")
-    if model.get("factorized") and env.get("controls") != "full36":
+    if model_config.get("factorized") and env_config.get("controls") != "full36":
         raise ValueError("Factorized actions require the full36 layout")

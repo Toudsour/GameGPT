@@ -1,7 +1,7 @@
 """Game-independent environment dispatch."""
 
 
-def adapter(name):
+def get_backend(name):
     if name == "mario":
         from . import mario
 
@@ -9,24 +9,14 @@ def adapter(name):
     raise ValueError(f"Unknown environment {name!r}")
 
 
-def make(config):
+def make_env(config):
     kwargs = config.copy()
-    backend = adapter(kwargs.pop("name"))
-    return backend.Env(**kwargs)
+    backend = get_backend(kwargs.pop("name"))
+    return backend.MarioEnv(**kwargs)
 
 
-def screen_adapter(name):
-    if name == "mario":
-        from . import mario_screen
-
-        return mario_screen
-    raise ValueError(f"No display interface for {name!r}")
-
-
-def make_screen(config):
-    """Choose the isolated display interface, never the reward-producing Env."""
+def make_pixel_env(config):
+    """Instantiate the isolated pixel-only interface without RAM rewards."""
     kwargs = config.copy()
-    name = kwargs.pop("name")
-    if "validation_stage" in kwargs:
-        return adapter(name).ValidationScreen(**kwargs)
-    return screen_adapter(name).Screen(**kwargs)
+    backend = get_backend(kwargs.pop("name"))
+    return backend.PixelMarioEnv(**kwargs)
