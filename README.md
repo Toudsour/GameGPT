@@ -2,69 +2,52 @@
 
 基于游戏画面与历史按键的因果 Transformer 智能体研究框架，当前实验环境为 NES《Super Mario Bros.》。
 
+## 标准训练/测试 Pipeline
+
+所有模型架构、奖励定义和训练算法共用唯一的 `ExperimentRunner`（`src/gamegpt/pipeline.py`）和标准评测入口（`gamegpt eval`），通过 4 个解耦层实现热插拔：
+
+1. **`envs/` + `rewards/`**：环境只产出观测与状态，`RewardSource` 独立定义奖励（`extrinsic` / `episodic` / `rnd` / `dynamics` / `controllability` / `goals` / `mixed`）。
+2. **`models/`**：通过 `build_model()` 注册表实例化架构（CNN / ViT、因果 Transformer、分解动作头、`FrameHead` 世界模型头），统一暴露 `act()` 与 `forward()`。
+3. **`algorithms/`**：统一 `Algorithm` 协议（`PPOAlgorithm`、`PPGAlgorithm`）与可组合辅助目标 `aux.py`（示范回放、世界模型反事实分支损失），以及独立离线行为克隆 `bc.py` 与世界模型训练 `world_model.py` / `counterfactual.py`。
+4. **`eval/`**：冻结 `train` / `dev` / `test` 三套切分；训练中可按 `eval.every` 自动跑 `dev` 面板并保存 `best_dev.pt`，每次运行自动落盘 `config.yaml`、`meta.json`（含 `git_commit`）、`metrics.jsonl` 与 TensorBoard。
+
 ## 目录结构
 
 ```text
 src/gamegpt/
-├── cli.py                  # 统一入口（train / demos / campaign / suite / evaluate / transfer / play）
-├── config.py               # 配置校验与模型预设（MODEL_PRESETS）
-├── models/
-│   ├── agent.py            # Agent, History, CausalBlock, CNN/ViT 编码器, joint_logits
-│   └── world_model.py      # FrameHead（动作条件帧差分世界模型头）
-├── envs/
-│   ├── controls.py         # NES 按键布局（standard14 / full36 等）与映射
-│   ├── openings.py         # base/dev/test 开局协议、ROM 路径与灰度工具
-│   ├── mario.py            # MarioEnv（完整环境）与 PixelMarioEnv（纯像素无奖励环境）
-│   └── vec_env.py          # VecEnv 多进程模拟器工作池
-├── data/
-│   ├── demos.py            # 用冻结教师模型（默认 checkpoints/mario-research.pt）采集教学轨迹
-│   └── dataset.py          # TrajectoryCorpus / ContextWindows 轨迹回放与因果窗口打包
-├── algorithms/
-│   ├── ppo.py              # Clipped PPO + GAE
-│   ├── ppg.py              # Phasic Policy Gradient (PPG)
-│   ├── intrinsic.py        # 纯像素内在激励（Episodic / RND / ForwardDynamics / VisualGoalBank）
-│   ├── rl_trainer.py       # 有奖励在线 RL（PPO / PPG）主循环与对照实验
-│   ├── pixel_rl.py         # 纯像素无外部奖励 RL 训练主循环
-│   ├── bc.py               # 离线行为克隆与模型架构 / 帧预测联合对比实验
-│   ├── world_model.py      # 帧差分预测世界模型头训练与评测
-│   └── counterfactual.py   # 反事实双动作分支世界模型与 PPO 联合训练
-└── eval/
-    ├── policy.py           # GreedyPolicy, SampledPolicy, load_policy, save_checkpoint
-    ├── runner.py           # 单关 / 连关 / 32 关套件 / 零样本迁移评测与录屏
-    └── fast_eval.py        # CUDA Graph 批量评测与配对 bootstrap 对比
+├── cli.py                  # 唯一 CLI：train / eval / play / demos
+├── config.py               # 声明式配置加载、校验与 MODEL_PRESETS
+├── pipeline.py             # ExperimentRunner：唯一训练/定期 dev 评测/断点续训主循环
+├── rewards/                # RewardSource：ExtrinsicReward / IntrinsicReward / MixedReward
+├── models/                 # Agent (CNN/ViT/CausalBlock/factorized) 与 FrameHead 世界模型头
+├── envs/                   # MarioEnv, PixelMarioEnv, VecEnv, controls, openings
+├── data/                   # 教师轨迹采集 (demos.py) 与因果窗口数据集 (dataset.py)
+├── algorithms/             # ppo.py, ppg.py, aux.py, bc.py
+└── eval/                   # policy.py + evaluator.py (统一 CUDA Graph 面板 / 单关 / 连关 / 录屏)
 ```
 
-配置文件位于 `configs/`：`ppo.yaml` 以及 `intrinsic_{episodic,rnd,dynamics,control,goals}.yaml`。保留的最强 14 键基线权重位于 `checkpoints/mario-research.pt`。
+配置文件均遵循同一份声明式 YAML 格式（`env` / `reward` / `model` / `algorithm` / `train` / `eval`）：`configs/ppo.yaml`、`configs/ppg.yaml` 及 `configs/intrinsic_{episodic,rnd,dynamics,control,goals}.yaml`。
+如需在任意在线 RL 实验中端到端联合训练帧预测世界模型，只需在 YAML 里配置 `model.world_model: true` 和 `algorithm.world_model_weight: 0.1`（正式评测时 `frame_head` 不会参与推理）。
 
 ## 快速开始
 
-使用 Python 3.12 和 `uv`，准备好 World 版 NES ROM（默认路径 `games/super-mario-bros/Super Mario Bros. (World).nes`，或设置环境变量 `GAMEGPT_ROM`）：
-
 ~~~bash
 uv sync --frozen
-# 运行保留的最强模型连续通关
-uv run --frozen gamegpt campaign --device cuda
+# 运行保留的最强模型（checkpoints/mario-research.pt）
+uv run --frozen gamegpt eval checkpoints/mario-research.pt --split base --device cuda
+uv run --frozen gamegpt eval checkpoints/mario-research.pt --split dev --cases 16 --device cuda
+
 # 用最强模型生成教学数据
 uv run --frozen gamegpt demos --output outputs/teacher.json.gz --device cuda
-~~~
 
-## 常用实验命令
-
-~~~bash
-# 在线 RL（PPO / PPG）
+# 统一入口训练（换 reward / model / algorithm / world_model 只需改 YAML）
 uv run --frozen gamegpt train --config configs/ppo.yaml --device cuda
-
-# 纯像素内在奖励训练（intrinsic_episodic / rnd / dynamics / control / goals）
+uv run --frozen gamegpt train --config configs/ppg.yaml --device cuda
 uv run --frozen gamegpt train --config configs/intrinsic_rnd.yaml --device cuda
 
-# 离线架构对比 / 帧预测联合训练
+# 离线架构对比（可选联合训练帧预测头）
 uv run --frozen python -m gamegpt.algorithms.bc --input outputs/teacher.json.gz --output outputs/bc.csv --trials cnn vit forecast --device cuda
 
-# 帧预测世界模型头与反事实分支联合训练
-uv run --frozen python -m gamegpt.algorithms.world_model --init checkpoints/mario-research.pt --output outputs/world_model --device cuda
-uv run --frozen python -m gamegpt.algorithms.counterfactual --init outputs/world_model/policy.pt --output outputs/counterfactual --device cuda
-
-# 快速批量评测与单元测试
-uv run --frozen python -m gamegpt.eval.fast_eval checkpoints/mario-research.pt --cases 16 --device cuda
+# 运行全部测试
 uv run --frozen pytest
 ~~~

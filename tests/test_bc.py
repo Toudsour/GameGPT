@@ -8,12 +8,10 @@ import pytest
 import torch
 
 from gamegpt.algorithms.bc import chunked_bc_forward, train_bc
-from gamegpt.algorithms.counterfactual import combine_replay_objectives
-from gamegpt.algorithms.world_model import weighted_frame_loss
 from gamegpt.data import Demo, FrameTargets, TrajectoryCorpus, dataset, pack_trajectories
 from gamegpt.envs.controls import LAYOUTS
 from gamegpt.envs.openings import eval_openings
-from gamegpt.models import Agent
+from gamegpt.models import Agent, weighted_frame_loss
 
 
 def test_forecast_capture_keeps_terminal_labels_and_excludes_stage_changes(monkeypatch):
@@ -115,14 +113,3 @@ def test_masked_targets_never_affect_gradients_or_the_policy_loss():
     windows.corpus.targets = None
     with pytest.raises(ValueError, match="matching captured"):
         train_bc(model, windows, frame_weight=0.1, **kwargs)
-
-
-def test_ppo_arms_replay_the_same_correct_labels_with_unit_weight():
-    windows = make_windows()
-    policy = Agent((16, 16), 14, 3, 16, 1, 2)
-    control = combine_replay_objectives(windows, 123, None, 0)
-    joint = combine_replay_objectives(windows, 123, lambda net: 2.0, 0.1)
-    for _ in range(3):
-        a, b = control(policy), joint(policy)
-        torch.testing.assert_close(b, a + 0.2)
-        assert torch.autograd.grad(b, policy.policy.weight)[0].abs().max() > 0

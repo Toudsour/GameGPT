@@ -1,120 +1,128 @@
-"""Frame-delta world-model head attachment, training and ablation evaluation."""
+"""Configurable Agent world-model component: eval isolation and joint RL training."""
+
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from gamegpt.algorithms.world_model import (
-    TransitionBatch,
-    collect_transitions,
-    evaluate_frame_head,
-    fit_frame_head,
-    weighted_frame_loss,
-)
-from gamegpt.eval import load_policy
-from gamegpt.models import Agent
+from gamegpt.algorithms.ppg import PPGAlgorithm
+from gamegpt.algorithms.ppo import PPOAlgorithm, chunked_forward
+from gamegpt.config import load_config
+from gamegpt.eval import GreedyPolicy, load_policy
+from gamegpt.models import Agent, build_model, weighted_frame_loss
+from gamegpt.pipeline import run_experiment
 
 
-def test_optional_head_preserves_policy_and_round_trips(tmp_path):
+def test_world_model_config_options_and_checkpoint_round_trip(tmp_path):
     torch.manual_seed(3)
     cfg = dict(context=3, width=32, layers=1, heads=2)
-    model = Agent((17, 19), 4, **cfg).eval()
+    plain = build_model((17, 19), 4, cfg).eval()
+    assert plain.frame_head is None
+    assert build_model((17, 19), 4, dict(cfg, world_model=False)).frame_head is None
+    assert build_model((17, 19), 4, dict(cfg, world_model=True)).frame_head.offsets == (1,)
+    assert build_model((17, 19), 4, dict(cfg, world_model={"offsets": [6]})).frame_head.offsets == (
+        6,
+    )
+    with pytest.raises(ValueError, match="not both"):
+        Agent((17, 19), 4, **cfg, world_model=True, frame_offsets=[1, 6])
+
     frames = torch.randint(256, (2, 3, 17, 19), dtype=torch.uint8)
     previous = torch.tensor([[-2, -1, 0], [-1, 3, 1]])
     actions = torch.tensor([0, 1])
-    original = model(frames, previous)
-    with pytest.raises(ValueError, match="no frame"):
-        model.predict_change(frames, previous, actions)
-    model.add_frame_head((1, 6))
-    prediction = model.predict_change(frames, previous, actions)
-    assert prediction.shape == (2, 2, 17, 19)
-    assert prediction.abs().max() <= 1
-    assert not torch.equal(prediction, model.predict_change(frames, previous, actions + 1))
-    tokens, spatial = model.encode(frames, previous, return_map=True)
-    torch.testing.assert_close(tokens, model.encode(frames, previous))
-    _, last = model.encode(frames[:, -1:], previous[:, -1:], return_map=True)
-    torch.testing.assert_close(spatial, last)
-    path = tmp_path / "forecast.pt"
-    config = dict(env={"name": "toy"}, model=dict(cfg, frame_offsets=[1, 6]))
-    torch.save(dict(shape=(17, 19), actions=4, config=config, model=model.state_dict()), path)
+    original = plain(frames, previous)
+    plain.add_frame_head((1, 6))
+    logits, value, pred = plain(frames, previous, actions=actions)
+    torch.testing.assert_close((logits, value), original, atol=0, rtol=0)
+    torch.testing.assert_close(pred, plain.predict_change(frames, previous, actions))
+    assert pred.shape == (2, 2, 17, 19) and pred.abs().max() <= 1
+    assert not torch.equal(pred, plain.predict_change(frames, previous, actions + 1))
+
+    path = tmp_path / "wm.pt"
+    config = dict(env={"name": "toy"}, model=dict(cfg, world_model={"offsets": [1, 6]}))
+    torch.save(dict(shape=(17, 19), actions=4, config=config, model=plain.state_dict()), path)
     loaded, _, _ = load_policy(path, "cpu")
     torch.testing.assert_close(loaded(frames, previous), original, atol=0, rtol=0)
-    torch.testing.assert_close(loaded.predict_change(frames, previous, actions), prediction)
+    torch.testing.assert_close(loaded.predict_change(frames, previous, actions), pred)
 
 
-def test_signed_targets_weights_and_pixel_metrics():
-    current = torch.tensor([[[255, 0]]], dtype=torch.uint8)
-    future = torch.tensor([[[[0, 0]], [[255, 255]]]], dtype=torch.uint8)
-    data = TransitionBatch(torch.zeros(1), torch.zeros(1), current, torch.zeros(1), future)
-    expected = torch.tensor([[[[-1.0, 0.0]], [[0.0, 1.0]]]])
-    torch.testing.assert_close(data.delta(), expected)
-    assert weighted_frame_loss(expected, data.delta()) == 0
-    assert weighted_frame_loss(expected * 0, data.delta()) > weighted_frame_loss(
-        expected * 0, data.delta(), alpha=0
+def test_eval_policy_never_invokes_frame_head():
+    model = Agent((16, 16), 4, 3, 16, 1, 2, world_model=True).eval()
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("frame_head must never run during evaluation")
+
+    model.frame_head.forward = forbid
+    policy = GreedyPolicy(model, 2, "cpu")
+    obs = np.zeros((2, 16, 16), dtype=np.uint8)
+    assert len(policy.act(obs)) == 2
+
+
+def test_chunked_world_model_forward_and_joint_ppo_ppg_updates():
+    from gamegpt.algorithms.ppo import history_windows
+
+    torch.manual_seed(11)
+    model = Agent((16, 16), 5, 3, 32, 1, 2, world_model=True)
+    video = torch.randint(0, 256, (4, 3, 16, 16), dtype=torch.uint8)
+    inputs = torch.randint(0, 5, (4, 3))
+    inputs[0] = -1
+    frames = history_windows(video, 3, 0)
+    prev = history_windows(inputs, 3, -2)
+    actions = torch.randint(0, 5, (12,))
+    ids = torch.arange(12).view(4, 3).T.reshape(-1, 2)
+    logits, val, pred = model(
+        frames[ids.flatten()], prev[ids.flatten()], actions=actions[ids.flatten()]
     )
-
-    class Perfect(torch.nn.Module):
-        offsets = (1, 6)
-
-        def forward(self, *inputs):
-            return expected
-
-    scores = evaluate_frame_head(Perfect(), data, batch_size=2, seed=42)
-    for offset in ("1", "6"):
-        assert scores["copy"][offset]["mae"] == 0.5
-        assert scores["copy"][offset]["changed_mae"] == 1.0
-        assert scores["forecast"][offset]["mse"] == 0
-
-
-def test_input_shuffles_leave_targets_and_other_conditions_intact():
-    class Separate(torch.nn.Module):
-        offsets = (1, 6)
-
-        def forward(self, hidden, spatial, current, actions):
-            return torch.stack((hidden, actions), dim=1)[:, :, None, None].float()
-
-    bits = torch.arange(32) % 2
-    current = torch.zeros((32, 1, 1), dtype=torch.uint8)
-    target = (255 * torch.stack((bits, 1 - bits), dim=1)).byte()[:, :, None, None]
-    data = TransitionBatch(bits, current, current, 1 - bits, target)
-    scores = evaluate_frame_head(Separate(), data, batch_size=7, seed=23)
-    assert scores["shuffled_hidden"]["1"]["mae"] > 0
-    assert scores["shuffled_hidden"]["6"]["mae"] == 0
-    assert scores["shuffled_action"]["1"]["mae"] == 0
-    assert scores["shuffled_action"]["6"]["mae"] > 0
-
-
-def test_only_uninterrupted_transitions_train_the_head():
-    class Pool:
-        count, shape, actions = 2, (16, 16), 4
-
-        def call(self, command, args):
-            if command == "begin":
-                self.t = 0
-                return [(np.full(self.shape, value, np.uint8), {}) for value in args]
-            assert command == "frame_pair"
-            self.t += 1
-            if self.t == 3:
-                assert args[0] is None
-                return [None, None]
-            pair = tuple(np.full(self.shape, 6 * (self.t - 1) + t, np.uint8) for t in (1, 6))
-            return [pair if self.t == 1 else None, pair]
-
-    torch.manual_seed(42)
-    model = Agent(Pool.shape, 4, 2, 32, 1, 2).eval().requires_grad_(False)
-    frozen = {k: v.clone() for k, v in model.state_dict().items()}
-    model.add_frame_head([1, 6])
-    data = collect_transitions(model, Pool(), [0, 100], steps=5, noise=1, seed=23)
-    assert data.current[:, 0, 0].tolist() == [0, 0, 6, 100, 100, 6]
-    assert data.future[:, :, 0, 0].tolist() == [[1, 6], [1, 6], [7, 12]] * 2
-    assert not data.hidden.requires_grad and not data.spatial.requires_grad
-    frames = data.current[torch.tensor([[1, 2], [2, 3]])]
-    prior = torch.tensor([[-1, data.actions[1].item()], [-2, -1]])
-    torch.testing.assert_close(
-        model.policy_features(model.encode(frames, prior)), data.hidden[[2, 3]]
+    c_logits, c_val, c_pred = chunked_forward(
+        model, frames, prev, ids, actions=actions[ids.flatten()]
     )
-    initial = model.frame_head.action.weight.clone()
-    fit_frame_head(model.frame_head, data, epochs=1, batch_size=4, learning_rate=0.001)
-    assert not torch.equal(initial, model.frame_head.action.weight)
-    for k, v in frozen.items():
-        assert torch.equal(v, model.state_dict()[k])
+    torch.testing.assert_close(c_logits, logits)
+    torch.testing.assert_close(c_val, val)
+    torch.testing.assert_close(c_pred, pred)
+
+    with torch.no_grad():
+        logp = model(frames, prev)[0].log_softmax(-1).gather(1, actions[:, None]).squeeze(1)
+    batch = (frames, prev, actions, logp, torch.randn(12), torch.randn(12))
+    targets = (
+        torch.randint(0, 256, (12, 16, 16), dtype=torch.uint8),
+        torch.ones(12, dtype=torch.bool),
+    )
+    cfg = dict(
+        learning_rate=1e-3,
+        epochs=1,
+        envs=3,
+        horizon=4,
+        minibatch=12,
+        chunk_size=2,
+        clip=0.2,
+        entropy=0.01,
+        value_weight=0.5,
+        target_kl=0.5,
+        grad_clip=1.0,
+        world_model_weight=0.2,
+    )
+    before_head = model.frame_head.action.weight.detach().clone()
+    stats = PPOAlgorithm(model, cfg).update(model, batch, world_model_targets=targets)
+    assert stats["world_model_loss"] > 0
+    assert not torch.equal(model.frame_head.action.weight, before_head)
+
+    ppg = PPGAlgorithm(model, dict(cfg, phase_interval=2, aux_epochs=1))
+    assert ppg.critic.frame_head is None
+    ppg_stats = ppg.update(model, batch, world_model_targets=targets)
+    assert ppg_stats["world_model_loss"] > 0
+    assert weighted_frame_loss(torch.zeros(2, 1, 4, 4), torch.zeros(2, 1, 4, 4)) == 0
+
+
+@pytest.mark.rom
+def test_pipeline_jointly_trains_world_model_head_without_separate_script(tmp_path):
+    cfg = load_config(Path("configs/ppo.yaml"))
+    if not Path(cfg["env"]["rom"]).is_file():
+        pytest.skip("Requires local ROM")
+    cfg["model"].update(width=32, layers=1, heads=2, context=2, world_model=True)
+    cfg["algorithm"].update(minibatch=4, chunk_size=2, epochs=1, world_model_weight=0.1)
+    cfg["train"].update(stages=["1-1", "1-2"], envs=2, horizon=4, updates=1, save_every=1)
+    cfg["env"]["max_steps"] = 8
+    model, _ = run_experiment(cfg, tmp_path / "wm_run", "cpu")
+    assert model.frame_head is not None
+    metrics = (tmp_path / "wm_run" / "metrics.jsonl").read_text()
+    assert '"world_model_loss":' in metrics

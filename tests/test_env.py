@@ -147,7 +147,7 @@ def test_start_states_and_snapshots(env):
 
 
 @pytest.mark.rom
-def test_frame_pair_uses_first_native_frame_and_next_decision(env):
+def test_step_with_first_frame_captures_first_native_frame(env):
     env.reset(options=eval_openings("base")[0])
     action = ACTIONS.index(("RIGHT", "A"))
     env.step(action)
@@ -157,40 +157,13 @@ def test_frame_pair_uses_first_native_frame_and_next_decision(env):
     expected, *_ = env.step(action)
     env.on_frame = None
     env.restore(state)
-    first, last = env.frame_pair(action)
+    first, (last, *_) = env.step_with_first_frame(action)
     assert len(seen) == env.repeat and env.on_frame is None
     np.testing.assert_array_equal(first, seen[0])
     np.testing.assert_array_equal(last, expected)
-    env.max_steps = env.steps + 1
-    assert env.frame_pair(action) is None
     with pytest.raises(ValueError):
-        env.frame_pair(-1)
+        env.step_with_first_frame(-1)
     assert env.on_frame is None
-
-
-@pytest.mark.rom
-def test_frame_branches_use_identical_start_and_keep_main_state(env):
-    env.reset(options=eval_openings("base")[0])
-    go = ACTIONS.index(("RIGHT", "B"))
-    jump = ACTIONS.index(("RIGHT", "A", "B"))
-    env.step(go)
-    start = env.snapshot()
-    other = env.frame_pair(jump)
-    env.restore(start)
-    expected = env.frame_pair(go)
-    after = env.snapshot()
-    following = env.step(go)
-    env.restore(start)
-    main, alt = env.frame_branches(go, jump)
-    np.testing.assert_array_equal(main, expected)
-    np.testing.assert_array_equal(alt, other)
-    assert not np.array_equal(main[-1], alt[-1])
-    assert env.snapshot()[1:] == after[1:]
-    actual = env.step(go)
-    np.testing.assert_array_equal(actual[0], following[0])
-    assert actual[1:] == following[1:]
-    with pytest.raises(ValueError, match="distinct"):
-        env.frame_branches(go, go)
 
 
 @pytest.mark.rom

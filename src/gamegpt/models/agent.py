@@ -122,6 +122,7 @@ class Agent(nn.Module):
         visual_grid=None,
         encoder="cnn",
         factorized=False,
+        world_model=None,
         frame_offsets=None,
     ):
         super().__init__()
@@ -154,8 +155,25 @@ class Agent(nn.Module):
         nn.init.orthogonal_(self.value.weight, gain=0.1)
         nn.init.zeros_(self.value.bias)
         self.frame_head = None
+        offsets = self._resolve_world_model_offsets(world_model, frame_offsets)
+        if offsets is not None:
+            self.add_frame_head(offsets)
+
+    @staticmethod
+    def _resolve_world_model_offsets(world_model, frame_offsets):
+        if world_model is not None and frame_offsets is not None:
+            raise ValueError("Specify either world_model or frame_offsets, not both")
         if frame_offsets is not None:
-            self.add_frame_head(frame_offsets)
+            return tuple(frame_offsets)
+        if not world_model:
+            return None
+        if world_model is True:
+            return (1,)
+        if isinstance(world_model, dict):
+            if not world_model.get("enabled", True):
+                return None
+            return tuple(world_model.get("offsets", (1,)))
+        raise ValueError("world_model must be a bool or mapping with optional offsets")
 
     def add_frame_head(self, offsets):
         if not isinstance(self.vision, nn.Sequential):
@@ -213,8 +231,29 @@ class Agent(nn.Module):
         shared = (x.repeat_interleave(actions.size(1), dim=0) for x in (hidden, spatial, current))
         return self.frame_head(*shared, actions.flatten()).unflatten(0, actions.shape)
 
-    def forward(self, frames, previous):
-        return self.decide(self.encode(frames, previous))
+    def act(self, frames, previous, *, deterministic=False, generator=None):
+        """Standard policy sampling interface returning (action, logp, value)."""
+        logits, value = self.forward(frames, previous)
+        if deterministic:
+            action = logits.argmax(-1)
+        else:
+            noise = torch.empty_like(logits).exponential_(generator=generator)
+            action = (logits - noise.log()).argmax(-1)
+        logp = logits.log_softmax(-1).gather(1, action[:, None]).squeeze(1)
+        return action, logp, value
+
+    def forward(self, frames, previous, *, actions=None):
+        """Return (logits, value), or (logits, value, pred_delta) when training with world_model."""
+        if actions is None:
+            return self.decide(self.encode(frames, previous))
+        if self.frame_head is None:
+            raise ValueError("This agent has no frame prediction head")
+        tokens, spatial = self.encode(frames, previous, return_map=True)
+        hidden = self.policy_features(tokens)
+        logits, value = self.heads(hidden)
+        current = reduce_gray(frames[:, -1], self.input_size)
+        prediction = self.frame_head(hidden, spatial, current, actions)
+        return logits, value, prediction
 
 
 class History:

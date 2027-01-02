@@ -3,7 +3,13 @@
 import numpy as np
 import torch
 
-from gamegpt.algorithms.ppo import chunked_forward, collect_rollout, compute_gae, ppo_update
+from gamegpt.algorithms.ppo import (
+    build_gae_batch,
+    chunked_forward,
+    collect_rollout,
+    compute_gae,
+    ppo_update,
+)
 from gamegpt.eval import GreedyPolicy, SampledPolicy
 from gamegpt.models import Agent, CausalBlock, History
 
@@ -92,7 +98,24 @@ def test_ppo_auxiliary_loss_adds_replay_loss():
         replay_weight=0.1,
     )
     result = ppo_update(model, optimizer, batch, cfg, aux_loss_fn=aux)
-    assert result["replay_loss"] > 0 and result["updates_used"] == 1
+    assert result["aux_loss"] > 0 and result["updates_used"] == 1
+
+
+def test_agent_act_supports_deterministic_and_seeded_sampling():
+    model = Agent((16, 16), 4, 2, 16, 1, 2).eval()
+    frames = torch.randint(0, 256, (6, 2, 16, 16), dtype=torch.uint8)
+    prev = torch.full((6, 2), -1, dtype=torch.long)
+    with torch.no_grad():
+        logits, expected_v = model(frames, prev)
+        act_det, logp_det, val_det = model.act(frames, prev, deterministic=True)
+        torch.testing.assert_close(val_det, expected_v)
+        assert torch.equal(act_det, logits.argmax(-1))
+        torch.testing.assert_close(
+            logp_det, logits.log_softmax(-1).gather(1, act_det[:, None]).squeeze(1)
+        )
+        a1, _, _ = model.act(frames, prev, generator=torch.Generator().manual_seed(9))
+        a2, _, _ = model.act(frames, prev, generator=torch.Generator().manual_seed(9))
+        assert torch.equal(a1, a2)
 
 
 def test_cached_rollout_and_chunk_gradients_match_even_across_resets():
@@ -115,14 +138,15 @@ def test_cached_rollout_and_chunk_gradients_match_even_across_resets():
     torch.manual_seed(7)
     torch.set_num_threads(2)
     model = Agent((16, 16), 5, 4, 32, 1, 2)
-    cfg = dict(horizon=16, gamma=0.99, gae_lambda=0.9)
+    cfg = dict(gamma=0.99, gae_lambda=0.9)
 
     def rollout(cached):
         torch.manual_seed(103)
         history = History(np.ones((3, 16, 16), np.uint8), 4, "cpu")
-        return collect_rollout(
-            AutoReset(), model, history, dict(cfg, cache_embeddings=cached), "cpu"
-        )[0]
+        data = collect_rollout(
+            AutoReset(), model, "cpu", 16, history=history, cache_embeddings=cached
+        )
+        return build_gae_batch(data, data.extrinsic_rewards, cfg)
 
     full = rollout(False)
     cached = rollout(True)

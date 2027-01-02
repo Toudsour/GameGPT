@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from gamegpt.algorithms.rl_trainer import initialize_policy
 from gamegpt.config import MODEL_PRESETS, apply_preset, load_config
 from gamegpt.envs import make_env, make_pixel_env
 from gamegpt.envs.controls import (
@@ -21,7 +20,8 @@ from gamegpt.envs.controls import (
     validate_interface,
 )
 from gamegpt.envs.openings import eval_openings, resolve_image_shape
-from gamegpt.models import Agent, joint_logits
+from gamegpt.models import Agent, build_model, joint_logits
+from gamegpt.pipeline import initialize_policy
 
 
 def test_layout_and_factorized_marginals():
@@ -74,7 +74,9 @@ def test_model_presets_and_vit_spatial_attention():
         candidate = apply_preset(cfg, name)
         env = candidate["env"]
         with torch.device("meta"):
-            net = Agent(env.get("image_size", (56, 60)), len(layout_for(env)), **candidate["model"])
+            net = build_model(
+                env.get("image_size", (56, 60)), len(layout_for(env)), candidate["model"]
+            )
         assert sum(p.numel() for p in net.parameters()) < 51_000_000
     model = Agent((56, 60), 36, 2, 32, 1, 2, encoder="vit", factorized=True)
     y, v = model(torch.randint(255, (3, 2, 56, 60)), torch.tensor([[-1, 0], [-2, -1], [4, 8]]))
@@ -86,6 +88,7 @@ def test_model_presets_and_vit_spatial_attention():
 def test_configs_use_standard14_controls():
     for stem in (
         "ppo",
+        "ppg",
         "intrinsic_episodic",
         "intrinsic_rnd",
         "intrinsic_goals",

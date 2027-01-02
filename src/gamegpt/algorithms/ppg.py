@@ -1,4 +1,4 @@
-"""Phasic Policy Gradient (PPG) with a separate critic and auxiliary value distillation."""
+"""Phasic Policy Gradient (PPG) adhering to the unified Algorithm protocol."""
 
 from copy import deepcopy
 
@@ -43,7 +43,7 @@ def _run_value_epoch(net, optimizer, batch, config, reference_logp=None):
     return torch.stack(losses).mean()
 
 
-class PPGTrainer:
+class PPGAlgorithm:
     """Decouple policy and value optimization into policy and auxiliary phases."""
 
     def __init__(self, model, config):
@@ -52,36 +52,45 @@ class PPGTrainer:
         self.aux_epochs = config.get("aux_epochs", 2)
         if min(self.interval, self.aux_epochs) < 1:
             raise ValueError("Phases must have positive lengths")
+        self.optimizer = build_optimizer(model, config)
         self.critic = deepcopy(model)
-        self.optimizer = build_optimizer(self.critic, config)
+        self.critic.frame_head = None
+        self.critic_optimizer = build_optimizer(self.critic, config)
         self.pending = []
 
     def state_dict(self):
         return dict(
-            critic=self.critic.state_dict(),
             optimizer=self.optimizer.state_dict(),
+            critic=self.critic.state_dict(),
+            critic_optimizer=self.critic_optimizer.state_dict(),
             pending=self.pending,
         )
 
     def load_state_dict(self, state):
-        self.critic.load_state_dict(state["critic"])
         self.optimizer.load_state_dict(state["optimizer"])
+        self.critic.load_state_dict(state["critic"])
+        self.critic_optimizer.load_state_dict(state["critic_optimizer"])
         device = next(self.critic.parameters()).device
         self.pending = [tuple(x.to(device) for x in batch) for batch in state["pending"]]
 
-    def update(self, model, optimizer, batch, *, aux_loss_fn=None):
+    def update(self, model, batch, *, aux_loss_fn=None, world_model_targets=None):
         stats = ppo.ppo_update(
-            model, optimizer, batch, dict(self.config, value_weight=0.0), aux_loss_fn=aux_loss_fn
+            model,
+            self.optimizer,
+            batch,
+            dict(self.config, value_weight=0.0),
+            aux_loss_fn=aux_loss_fn,
+            world_model_targets=world_model_targets,
         )
         stats["critic_loss"] = _run_value_epoch(
-            self.critic, self.optimizer, batch, self.config
+            self.critic, self.critic_optimizer, batch, self.config
         ).item()
         self.pending.append((batch[0], batch[1], batch[-1]))
         if len(self.pending) == self.interval:
-            stats["auxiliary_loss"] = self.run_auxiliary_phase(model, optimizer)
+            stats["auxiliary_loss"] = self.finish(model)
         return stats
 
-    def run_auxiliary_phase(self, model, optimizer):
+    def finish(self, model):
         if not self.pending:
             return None
         cfg = self.config
@@ -89,7 +98,7 @@ class PPGTrainer:
         losses = []
         for _ in range(self.aux_epochs):
             for batch, ref in zip(self.pending, references, strict=True):
-                losses.append(_run_value_epoch(model, optimizer, batch, cfg, ref))
-                _run_value_epoch(self.critic, self.optimizer, batch, cfg)
+                losses.append(_run_value_epoch(model, self.optimizer, batch, cfg, ref))
+                _run_value_epoch(self.critic, self.critic_optimizer, batch, cfg)
         self.pending.clear()
         return torch.stack(losses).mean().item()

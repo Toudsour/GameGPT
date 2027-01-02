@@ -60,7 +60,7 @@ def load_demos(path):
 
 
 def collect_demos(policy, config, device, cases):
-    from ..eval.runner import run_episodes
+    from ..eval.evaluator import run_episodes
 
     demos = []
     stages = list(STAGES)
@@ -91,8 +91,8 @@ def collect_demos(policy, config, device, cases):
 def generate_teacher_demos(teacher_path, output_path, *, seed=5071, cases=16, device="cuda"):
     import torch
 
+    from ..eval.evaluator import play_campaign
     from ..eval.policy import load_policy
-    from ..eval.runner import play_campaign
 
     torch.set_num_threads(2)
     start_time = time.monotonic()

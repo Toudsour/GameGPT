@@ -8,24 +8,25 @@ import pytest
 import torch
 from PIL import Image
 
-from gamegpt.algorithms.intrinsic import (
-    RND,
-    ForwardDynamics,
-    VisualGoalBank,
-    downsample_features,
-    episodic_novelty,
-)
-from gamegpt.algorithms.pixel_rl import (
-    collect_compact_rollout,
+from gamegpt.algorithms.ppo import (
+    RolloutData,
+    chunked_forward,
+    collect_rollout,
     history_windows,
-    reconcile_metrics,
-    train_pixel_rl,
 )
-from gamegpt.algorithms.ppo import chunked_forward
 from gamegpt.config import load_config
 from gamegpt.envs import make_env, make_pixel_env
 from gamegpt.envs.openings import TRAIN_IDLE_FRAMES, eval_openings, sample_training_opening
 from gamegpt.models import Agent, reduce_gray
+from gamegpt.pipeline import reconcile_metrics, run_experiment
+from gamegpt.rewards import (
+    RND,
+    ForwardDynamics,
+    VisualGoalBank,
+    build_reward,
+    downsample_features,
+    episodic_novelty,
+)
 
 
 def test_episodic_novelty_is_causal_and_position_agnostic():
@@ -100,12 +101,13 @@ def test_fixed_budget_resume_no_emulator_state(tmp_path, method):
     if not Path(cfg["env"]["rom"]).is_file():
         pytest.skip("Requires local ROM")
     cfg["model"].update(width=32, heads=2, layers=1, context=3)
-    cfg["train"].update(envs=2, horizon=8, minibatch=8, epochs=1, updates=2, save_every=1)
-    train_pixel_rl(cfg, tmp_path / "full", "cpu")
+    cfg["algorithm"].update(minibatch=8, epochs=1)
+    cfg["train"].update(envs=2, horizon=8, updates=2, save_every=1)
+    run_experiment(cfg, tmp_path / "full", "cpu")
     cfg["train"]["updates"] = 1
-    train_pixel_rl(cfg, tmp_path / "resumed", "cpu")
+    run_experiment(cfg, tmp_path / "resumed", "cpu")
     cfg["train"]["updates"] = 2
-    train_pixel_rl(cfg, tmp_path / "resumed", "cpu", tmp_path / "resumed/latest.pt")
+    run_experiment(cfg, tmp_path / "resumed", "cpu", tmp_path / "resumed/latest.pt")
     a, b = [
         torch.load(tmp_path / name / "latest.pt", weights_only=True) for name in ("full", "resumed")
     ]
@@ -114,9 +116,40 @@ def test_fixed_budget_resume_no_emulator_state(tmp_path, method):
         "recent",
         "episodes",
     }.intersection(a)
-    for part in ["model"] + (["auxiliary"] if method != "episodic" else []):
-        for key in a[part]:
-            torch.testing.assert_close(a[part][key], b[part][key], atol=0, rtol=0)
+    for part in ("model", "reward"):
+        torch.testing.assert_close(a[part], b[part], atol=0, rtol=0)
+
+
+def test_mixed_reward_combines_extrinsic_and_intrinsic():
+    reward_source = build_reward(
+        {
+            "type": "mixed",
+            "extrinsic_weight": 2.0,
+            "intrinsic_weight": 0.5,
+            "intrinsic": {"type": "episodic", "scale": 1.0},
+        },
+        (8, 8),
+        4,
+        torch.device("cpu"),
+    )
+    assert not reward_source.pixels_only and reward_source.needs_video
+    video = torch.randint(0, 256, (5, 2, 8, 8), dtype=torch.uint8)
+    ext = torch.ones((4, 2))
+    rollout = RolloutData(
+        frames=torch.zeros((8, 2, 8, 8), dtype=torch.uint8),
+        previous=torch.zeros((8, 2), dtype=torch.long),
+        actions=torch.zeros(8, dtype=torch.long),
+        logps=torch.zeros(8),
+        values=torch.zeros((4, 2)),
+        dones=torch.zeros((4, 2), dtype=torch.bool),
+        bootstrap=torch.zeros(2),
+        extrinsic_rewards=ext,
+        outcomes=[],
+        video=video,
+    )
+    rewards, stats = reward_source.compute(rollout)
+    assert rewards.shape == (4, 2) and torch.isfinite(rewards).all()
+    assert stats["extrinsic_mean"] == 1.0 and "mean_coverage" in stats
 
 
 def test_dynamics_uses_only_causal_features_and_scores_before_fit():
@@ -213,11 +246,18 @@ def test_score_sensor_independent_of_input_size():
     videos = []
     for size in ((8, 12), (16, 24), (32, 48)):
         model = Agent((32, 48), 5, 4, 32, 1, 2, input_size=size, visual_grid=(2, 3))
-        batch, values, video = collect_compact_rollout(
-            Camera(), model, torch.device("cpu"), 0, 7, (16, 24)
+        rollout = collect_rollout(
+            Camera(),
+            model,
+            torch.device("cpu"),
+            7,
+            seed=0,
+            pixels_only=True,
+            video_size=(16, 24),
+            compact=True,
         )
-        assert batch[0].shape == (14, 4, *size) and values.shape == (7, 2)
-        videos.append(video)
+        assert rollout.frames.shape == (14, 4, *size) and rollout.values.shape == (7, 2)
+        videos.append(rollout.video)
     assert torch.equal(videos[0], videos[1]) and torch.equal(videos[0], videos[2])
 
 

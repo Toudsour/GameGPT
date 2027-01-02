@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from ..envs.controls import validate_interface
-from ..models import Agent
+from ..models import build_model
 
 
 def save_checkpoint(data, path):
@@ -56,7 +56,7 @@ def load_policy(checkpoint, device):
     payload = Path(checkpoint).read_bytes()
     data = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
     validate_interface(data["config"]["env"], data["actions"], data["config"]["model"])
-    model = Agent(data["shape"], data["actions"], **data["config"]["model"])
+    model = build_model(data["shape"], data["actions"], data["config"]["model"])
     model.load_state_dict(data["model"])
     cfg = data["config"]
     model.training_stages = cfg.get("imitation", cfg.get("train", {})).get("stages")

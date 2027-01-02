@@ -1,0 +1,50 @@
+# Standard 14-action multi-stage PPG configuration.
+env:
+  name: mario
+  rom: games/super-mario-bros/Super Mario Bros. (World).nes
+  controls: standard14
+  repeat: 6
+  max_steps: 900
+  stall_steps: 901
+  progress_reward: 0.006
+  time_cost: 0.001
+  death_cost: 0.5
+  success_reward: 2.0
+reward:
+  type: extrinsic
+model:
+  type: agent
+  encoder: cnn
+  context: 8
+  width: 256
+  layers: 4
+  heads: 4
+algorithm:
+  name: ppg
+  optimizer: adamw
+  weight_decay: 0.01
+  learning_rate: 0.00015
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip: 0.15
+  target_kl: 0.025
+  entropy: 0.012
+  value_weight: 0.0
+  grad_clip: 0.5
+  epochs: 3
+  minibatch: 512
+  chunk_size: 16
+  phase_interval: 4
+  aux_epochs: 2
+  clone_weight: 1.0
+train:
+  stages: all
+  seed: 314159
+  envs: 32
+  horizon: 128
+  updates: 64
+  save_every: 32
+  cache_embeddings: true
+eval:
+  every: 0
+  cases: 8

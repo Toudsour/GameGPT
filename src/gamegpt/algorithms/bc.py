@@ -11,8 +11,8 @@ from ..data.dataset import TrajectoryCorpus
 from ..data.demos import demo_digest
 from ..envs import mario
 from ..envs.controls import layout_for
-from ..eval.fast_eval import evaluate_panel
-from .world_model import weighted_frame_loss
+from ..eval.evaluator import evaluate_panel
+from ..models.world_model import weighted_frame_loss
 
 
 def chunked_bc_forward(model, images, previous, actions=None):
@@ -171,9 +171,9 @@ def main():
         args.keep_dir.mkdir(parents=True)
     import torch
 
+    from ..eval.evaluator import select_eval_cases
     from ..eval.policy import save_checkpoint
-    from ..eval.runner import select_eval_cases
-    from ..models import Agent
+    from ..models import build_model
 
     torch.set_num_threads(2)
     config = load_config(Path("configs/ppo.yaml"))
@@ -200,7 +200,7 @@ def main():
             cfg["train"]["seed"] = seed
             torch.manual_seed(seed)
             torch.set_float32_matmul_precision("high")
-            model = Agent(size, len(actions), **cfg["model"]).to(args.device)
+            model = build_model(size, len(actions), cfg["model"]).to(args.device)
             count = sum(x.numel() for x in model.parameters())
             print(name, seed, count, "parameters", flush=True)
             info = train_bc(model, windows, args.epochs, args.rate, seed, frame_weight=weight)

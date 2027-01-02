@@ -1,14 +1,24 @@
-"""Action-conditioned grayscale frame delta prediction head."""
+"""Action-conditioned grayscale frame delta prediction head and loss."""
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 
+def weighted_frame_loss(prediction, change, alpha=5.0, *, mask=None):
+    """Smooth-L1 frame delta loss emphasizing pixels that actually changed."""
+    error = F.smooth_l1_loss(prediction.float(), change, reduction="none", beta=0.05)
+    weighted = (1 + alpha * change.abs()) * error
+    if mask is None:
+        return weighted.mean()
+    per_step = weighted.flatten(1).mean(1)
+    return (per_step * mask).sum() / mask.sum().clamp_min(1)
+
+
 class FrameHead(nn.Module):
     """Predict signed grayscale changes at each offset from the same observation."""
 
-    def __init__(self, width, actions, offsets):
+    def __init__(self, width, actions, offsets=(1,)):
         super().__init__()
         self.offsets = tuple(offsets)
         if not self.offsets or any(type(t) is not int or t < 1 for t in self.offsets):

@@ -35,10 +35,6 @@ def _worker_loop(pipe, config, pixels_only):
                 result = (obs, reward, done, info if done else None)
             elif command == "trial":
                 result = None if arg is None else env.step(arg)
-            elif command == "frame_pair":
-                result = None if arg is None else env.frame_pair(arg)
-            elif command == "frame_branches":
-                result = None if arg is None else env.frame_branches(*arg)
             elif command == "campaign":
                 if not config.get("continuous"):
                     raise ValueError("A campaign requires a continuous console")

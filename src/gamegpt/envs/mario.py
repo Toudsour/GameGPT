@@ -292,25 +292,6 @@ class MarioEnv(gym.Env):
             self.on_frame = None
         return first, result
 
-    def frame_pair(self, action):
-        """Collect the first and last frames of one uninterrupted action repeat."""
-        first, (last, _, done, timeout, _) = self.step_with_first_frame(action)
-        if done or timeout:
-            return None
-        return first, last
-
-    def frame_branches(self, action, alternative):
-        """Probe another control locally, then advance only the main trajectory."""
-        if action == alternative:
-            raise ValueError("A branch needs two distinct actions")
-        state = self.snapshot()
-        try:
-            other = self.frame_pair(alternative)
-        finally:
-            self.restore(state)
-        main = self.frame_pair(action)
-        return None if main is None else (main, other)
-
     def advance(self, action):
         """Compute reward and termination without rendering an unused observation."""
         if not self.action_space.contains(action):
